@@ -24,6 +24,7 @@ type Consultation struct {
 	Analysis       string    `json:"analysis,omitempty"`
 	ResultImageURL string    `json:"result_image_url,omitempty"`
 	ErrorCode      string    `json:"error_code,omitempty"`
+	ErrorDetail    string    `json:"error_detail,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -18,6 +19,26 @@ type Client struct {
 type Result struct {
 	Analysis string
 	Image    string
+}
+
+type RunError struct {
+	Code   string
+	Detail string
+}
+
+func (e *RunError) Error() string { return e.Code }
+
+func responseDetail(status int, contentType string, raw []byte) string {
+	const maxBody = 16 << 10
+	truncated := len(raw) > maxBody
+	if truncated {
+		raw = raw[:maxBody]
+	}
+	body := strings.ToValidUTF8(string(raw), "�")
+	if truncated {
+		body += "\n...[truncated]"
+	}
+	return fmt.Sprintf("status=%d\ncontent_type=%s\nbody=%s", status, contentType, body)
 }
 
 func (c Client) Run(ctx context.Context, workflowID string, params map[string]any) (Result, error) {
@@ -45,14 +66,22 @@ func (c Client) Run(ctx context.Context, workflowID string, params map[string]an
 		return Result{}, err
 	}
 	if resp.StatusCode/100 != 2 {
-		return Result{}, fmt.Errorf("coze_http_%d", resp.StatusCode)
+		return Result{}, &RunError{Code: fmt.Sprintf("coze_http_%d", resp.StatusCode), Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
 	var envelope struct {
-		Code int             `json:"code"`
-		Data json.RawMessage `json:"data"`
+		Code   int             `json:"code"`
+		Msg    string          `json:"msg"`
+		Data   json.RawMessage `json:"data"`
+		Detail struct {
+			LogID string `json:"logid"`
+		} `json:"detail"`
 	}
-	if err = json.Unmarshal(raw, &envelope); err != nil || envelope.Code != 0 {
-		return Result{}, fmt.Errorf("coze_api_error")
+	if err = json.Unmarshal(raw, &envelope); err != nil {
+		return Result{}, &RunError{Code: "coze_api_error", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
+	}
+	if envelope.Code != 0 {
+		log.Printf("coze workflow failed: code=%d msg=%q logid=%s", envelope.Code, envelope.Msg, envelope.Detail.LogID)
+		return Result{}, &RunError{Code: fmt.Sprintf("coze_api_%d", envelope.Code), Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
 	var data struct {
 		Analysis string `json:"analysis"`
@@ -66,14 +95,14 @@ func (c Client) Run(ctx context.Context, workflowID string, params map[string]an
 		}
 	}
 	if err != nil {
-		return Result{}, fmt.Errorf("coze_output_mismatch")
+		return Result{}, &RunError{Code: "coze_output_mismatch", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
 	if data.Image == "" {
 		data.Image = data.Data
 	}
 	data.Analysis = strings.TrimSpace(data.Analysis)
 	if data.Analysis == "" {
-		return Result{}, fmt.Errorf("coze_output_mismatch")
+		return Result{}, &RunError{Code: "coze_output_mismatch", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
 	return Result{Analysis: data.Analysis, Image: strings.TrimSpace(data.Image)}, nil
 }

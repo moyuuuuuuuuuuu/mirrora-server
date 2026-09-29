@@ -87,18 +87,18 @@ func (s *Service) run(id string) {
 		log.Printf("start consultation %s: %v", id, err)
 		return
 	}
-	params := map[string]any{"photo_url": item.PhotoURL, "gender": item.Presentation, "presentation": item.Presentation, "preferences": item.Preferences, "adult_confirmed": true}
+	params := map[string]any{"photo_url": item.PhotoURL, "gender": item.Presentation, "presentation": item.Presentation, "preferences": item.Preferences, "adult_confirmed": true, "include_beauty": item.IncludeBeauty}
 	if item.Module == "tryon" {
 		params["garment_url"] = item.GarmentURL
 		params["garment_type"] = "auto"
-	}
-	if item.Module == "hair" {
-		params["include_beauty"] = item.IncludeBeauty
 	}
 	r, err := s.coze.Run(ctx, s.workflows[item.Module], params)
 	if err != nil {
 		item.Status = domain.StatusFailed
 		item.ErrorCode = err.Error()
+		if runErr, ok := err.(*coze.RunError); ok {
+			item.ErrorDetail = runErr.Detail
+		}
 		s.save(item)
 		return
 	}
@@ -129,6 +129,7 @@ func (s *Service) run(id string) {
 	item.Analysis = r.Analysis
 	item.ResultImageURL = image
 	item.ErrorCode = ""
+	item.ErrorDetail = ""
 	s.save(item)
 }
 func (s *Service) save(v *domain.Consultation) {

@@ -48,6 +48,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			email VARCHAR(254) NOT NULL UNIQUE,
 			nickname VARCHAR(120) NOT NULL,
+			avatar_url TEXT NOT NULL,
 			created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS email_codes (
@@ -80,6 +81,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			analysis MEDIUMTEXT NOT NULL,
 			result_image_url TEXT NOT NULL,
 			error_code VARCHAR(255) NOT NULL,
+			error_detail MEDIUMTEXT NOT NULL,
 			created_at DATETIME(6) NOT NULL,
 			updated_at DATETIME(6) NOT NULL,
 			CONSTRAINT fk_consultations_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -89,6 +91,24 @@ func (s *Store) migrate(ctx context.Context) error {
 	for _, statement := range statements {
 		if _, err := s.DB.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("migrate mysql: %w", err)
+		}
+	}
+	var avatarColumnCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='users' AND COLUMN_NAME='avatar_url'`).Scan(&avatarColumnCount); err != nil {
+		return fmt.Errorf("inspect users avatar column: %w", err)
+	}
+	if avatarColumnCount == 0 {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL AFTER nickname`); err != nil {
+			return fmt.Errorf("add users avatar column: %w", err)
+		}
+	}
+	var errorDetailColumnCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='consultations' AND COLUMN_NAME='error_detail'`).Scan(&errorDetailColumnCount); err != nil {
+		return fmt.Errorf("inspect consultations error detail column: %w", err)
+	}
+	if errorDetailColumnCount == 0 {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE consultations ADD COLUMN error_detail MEDIUMTEXT NOT NULL AFTER error_code`); err != nil {
+			return fmt.Errorf("add consultations error detail column: %w", err)
 		}
 	}
 	return nil
@@ -152,18 +172,45 @@ func (s *Store) ConsumeEmailCode(ctx context.Context, email, code string) error 
 	return tx.Commit()
 }
 
-func (s *Store) CreateSession(ctx context.Context, email, nickname, token string, expires time.Time) (int64, error) {
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO users(email,nickname) VALUES(?,?) ON DUPLICATE KEY UPDATE nickname=VALUES(nickname)`, email, nickname)
+type User struct {
+	ID        int64  `json:"-"`
+	Email     string `json:"email"`
+	Nickname  string `json:"nickname"`
+	AvatarURL string `json:"avatar"`
+}
+
+func (s *Store) CreateSession(ctx context.Context, email, nickname, token string, expires time.Time) (*User, error) {
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO users(email,nickname,avatar_url) VALUES(?,?,'') ON DUPLICATE KEY UPDATE email=VALUES(email)`, email, nickname)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var userID int64
-	if err = s.DB.QueryRowContext(ctx, `SELECT id FROM users WHERE email=?`, email).Scan(&userID); err != nil {
-		return 0, err
+	user := new(User)
+	if err = s.DB.QueryRowContext(ctx, `SELECT id,email,nickname,avatar_url FROM users WHERE email=?`, email).Scan(&user.ID, &user.Email, &user.Nickname, &user.AvatarURL); err != nil {
+		return nil, err
 	}
 	h := Hash(token)
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)`, h[:], userID, expires)
-	return userID, err
+	_, err = s.DB.ExecContext(ctx, `INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)`, h[:], user.ID, expires)
+	return user, err
+}
+
+func (s *Store) GetUser(ctx context.Context, id int64) (*User, error) {
+	user := new(User)
+	err := s.DB.QueryRowContext(ctx, `SELECT id,email,nickname,avatar_url FROM users WHERE id=?`, id).Scan(&user.ID, &user.Email, &user.Nickname, &user.AvatarURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return user, err
+}
+
+func (s *Store) UpdateUser(ctx context.Context, id int64, nickname, avatarURL string) (*User, error) {
+	result, err := s.DB.ExecContext(ctx, `UPDATE users SET nickname=?,avatar_url=? WHERE id=?`, nickname, avatarURL, id)
+	if err != nil {
+		return nil, err
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetUser(ctx, id)
 }
 
 func (s *Store) Authenticate(ctx context.Context, token string) (int64, bool) {
@@ -184,17 +231,17 @@ func (s *Store) Authenticate(ctx context.Context, token string) (int64, bool) {
 }
 
 func (s *Store) InsertConsultation(ctx context.Context, v *domain.Consultation) error {
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO consultations(id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.ID, v.UserID, v.Module, v.PhotoURL, v.GarmentURL, v.Presentation, v.Preferences, v.IncludeBeauty, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.CreatedAt, v.UpdatedAt)
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO consultations(id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.ID, v.UserID, v.Module, v.PhotoURL, v.GarmentURL, v.Presentation, v.Preferences, v.IncludeBeauty, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.CreatedAt, v.UpdatedAt)
 	return err
 }
 
 func scanConsultation(row interface{ Scan(...any) error }) (*domain.Consultation, error) {
 	v := new(domain.Consultation)
-	err := row.Scan(&v.ID, &v.UserID, &v.Module, &v.PhotoURL, &v.GarmentURL, &v.Presentation, &v.Preferences, &v.IncludeBeauty, &v.Status, &v.Analysis, &v.ResultImageURL, &v.ErrorCode, &v.CreatedAt, &v.UpdatedAt)
+	err := row.Scan(&v.ID, &v.UserID, &v.Module, &v.PhotoURL, &v.GarmentURL, &v.Presentation, &v.Preferences, &v.IncludeBeauty, &v.Status, &v.Analysis, &v.ResultImageURL, &v.ErrorCode, &v.ErrorDetail, &v.CreatedAt, &v.UpdatedAt)
 	return v, err
 }
 
-const consultationColumns = `id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,created_at,updated_at`
+const consultationColumns = `id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,created_at,updated_at`
 
 func (s *Store) GetConsultation(ctx context.Context, userID int64, id string) (*domain.Consultation, error) {
 	v, err := scanConsultation(s.DB.QueryRowContext(ctx, `SELECT `+consultationColumns+` FROM consultations WHERE id=? AND user_id=?`, id, userID))
@@ -243,6 +290,6 @@ func (s *Store) Pending(ctx context.Context) ([]*domain.Consultation, error) {
 	return out, rows.Err()
 }
 func (s *Store) UpdateConsultation(ctx context.Context, v *domain.Consultation) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE consultations SET status=?,analysis=?,result_image_url=?,error_code=?,updated_at=? WHERE id=?`, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.UpdatedAt, v.ID)
+	_, err := s.DB.ExecContext(ctx, `UPDATE consultations SET status=?,analysis=?,result_image_url=?,error_code=?,error_detail=?,updated_at=? WHERE id=?`, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.UpdatedAt, v.ID)
 	return err
 }

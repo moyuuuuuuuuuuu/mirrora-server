@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net/mail"
 	"net/smtp"
 	"strings"
@@ -49,8 +50,9 @@ func (a *EmailAuth) Send(ctx context.Context, email, ip string) error {
 	if err = a.Repo.SaveEmailCode(ctx, email, hash, now.Add(10*time.Minute), now, ip); err != nil {
 		return err
 	}
-	body := []byte("To: " + email + "\r\nSubject: Mirror verification code\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nYour verification code is " + code + ". It expires in 10 minutes.\r\n")
+	body := []byte("From: " + a.From + "\r\nTo: " + email + "\r\nSubject: Mirror verification code\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nYour verification code is " + code + ". It expires in 10 minutes.\r\n")
 	if err = a.sendMail(email, body); err != nil {
+		log.Printf("SMTP send failed: %v", err)
 		a.Repo.DeleteEmailCode(ctx, email)
 		return fmt.Errorf("email_send_failed")
 	}
@@ -105,10 +107,11 @@ func (a *EmailAuth) Verify(ctx context.Context, email, code string) (map[string]
 	}
 	nickname := strings.Split(email, "@")[0]
 	token := hex.EncodeToString(tokenBytes[:])
-	if _, err = a.Repo.CreateSession(ctx, email, nickname, token, time.Now().UTC().Add(30*24*time.Hour)); err != nil {
+	user, err := a.Repo.CreateSession(ctx, email, nickname, token, time.Now().UTC().Add(30*24*time.Hour))
+	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"token": token, "email": email, "nickname": nickname}, nil
+	return map[string]string{"token": token, "email": user.Email, "nickname": user.Nickname, "avatar": user.AvatarURL}, nil
 }
 func (a *EmailAuth) Authenticate(ctx context.Context, header string) (int64, bool) {
 	if a == nil || !strings.HasPrefix(header, "Bearer ") {

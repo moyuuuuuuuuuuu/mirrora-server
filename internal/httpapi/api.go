@@ -31,12 +31,53 @@ func (a *API) Handler() http.Handler {
 	m.HandleFunc("POST /v1/consultations", a.create)
 	m.HandleFunc("POST /v1/auth/email/code", a.sendEmailCode)
 	m.HandleFunc("POST /v1/auth/email/login", a.emailLogin)
+	m.HandleFunc("GET /v1/profile", a.getProfile)
+	m.HandleFunc("PUT /v1/profile", a.updateProfile)
 	m.HandleFunc("GET /v1/consultations", a.list)
 	m.HandleFunc("GET /v1/consultations/{id}", a.get)
 	if a.LocalDir != "" {
 		m.Handle("GET /assets/", http.StripPrefix("/assets/", http.FileServer(http.Dir(a.LocalDir))))
 	}
 	return a.cors(m)
+}
+func (a *API) getProfile(w http.ResponseWriter, r *http.Request) {
+	userID, ok := a.userID(r)
+	if !ok {
+		problem(w, 401, "login_required")
+		return
+	}
+	user, err := a.EmailAuth.Repo.GetUser(r.Context(), userID)
+	if err != nil {
+		problem(w, 500, "storage_error")
+		return
+	}
+	write(w, 200, user)
+}
+func (a *API) updateProfile(w http.ResponseWriter, r *http.Request) {
+	userID, ok := a.userID(r)
+	if !ok {
+		problem(w, 401, "login_required")
+		return
+	}
+	var x struct {
+		Nickname string `json:"nickname"`
+		Avatar   string `json:"avatar"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&x) != nil {
+		problem(w, 400, "invalid_json")
+		return
+	}
+	x.Nickname = strings.TrimSpace(x.Nickname)
+	if len([]rune(x.Nickname)) < 1 || len([]rune(x.Nickname)) > 30 || len(x.Avatar) > 2048 {
+		problem(w, 422, "invalid_profile")
+		return
+	}
+	user, err := a.EmailAuth.Repo.UpdateUser(r.Context(), userID, x.Nickname, x.Avatar)
+	if err != nil {
+		problem(w, 500, "storage_error")
+		return
+	}
+	write(w, 200, user)
 }
 func (a *API) sendEmailCode(w http.ResponseWriter, r *http.Request) {
 	var x struct {
@@ -199,7 +240,7 @@ func (a *API) cors(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", o)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
