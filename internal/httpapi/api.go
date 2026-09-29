@@ -33,8 +33,10 @@ func (a *API) Handler() http.Handler {
 	m.HandleFunc("POST /v1/consultations", a.create)
 	m.HandleFunc("POST /v1/auth/email/code", a.sendEmailCode)
 	m.HandleFunc("POST /v1/auth/email/login", a.emailLogin)
+	m.HandleFunc("POST /v1/auth/password/login", a.passwordLogin)
 	m.HandleFunc("GET /v1/profile", a.getProfile)
 	m.HandleFunc("PUT /v1/profile", a.updateProfile)
+	m.HandleFunc("PUT /v1/profile/password", a.updatePassword)
 	m.HandleFunc("GET /v1/consultations", a.list)
 	m.HandleFunc("GET /v1/consultations/{id}", a.get)
 	if a.LocalDir != "" {
@@ -115,6 +117,46 @@ func (a *API) emailLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, 200, result)
+}
+func (a *API) passwordLogin(w http.ResponseWriter, r *http.Request) {
+	var x struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&x) != nil {
+		problem(w, 400, "invalid_json")
+		return
+	}
+	if a.EmailAuth == nil {
+		problem(w, 503, "email_auth_not_configured")
+		return
+	}
+	result, err := a.EmailAuth.PasswordLogin(r.Context(), x.Email, x.Password)
+	if err != nil {
+		problem(w, 422, err.Error())
+		return
+	}
+	write(w, 200, result)
+}
+func (a *API) updatePassword(w http.ResponseWriter, r *http.Request) {
+	userID, ok := a.userID(r)
+	if !ok {
+		problem(w, 401, "login_required")
+		return
+	}
+	var x struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&x) != nil {
+		problem(w, 400, "invalid_json")
+		return
+	}
+	if err := a.EmailAuth.SetPassword(r.Context(), userID, x.CurrentPassword, x.NewPassword); err != nil {
+		problem(w, 422, err.Error())
+		return
+	}
+	write(w, 200, map[string]bool{"updated": true})
 }
 func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 	userID, ok := a.userID(r)

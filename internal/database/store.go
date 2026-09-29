@@ -49,6 +49,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			email VARCHAR(254) NOT NULL UNIQUE,
 			nickname VARCHAR(120) NOT NULL,
 			avatar_url TEXT NOT NULL,
+			password_hash VARBINARY(60) NULL,
 			created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS email_codes (
@@ -100,6 +101,15 @@ func (s *Store) migrate(ctx context.Context) error {
 	if avatarColumnCount == 0 {
 		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL AFTER nickname`); err != nil {
 			return fmt.Errorf("add users avatar column: %w", err)
+		}
+	}
+	var passwordColumnCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='users' AND COLUMN_NAME='password_hash'`).Scan(&passwordColumnCount); err != nil {
+		return fmt.Errorf("inspect users password column: %w", err)
+	}
+	if passwordColumnCount == 0 {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE users ADD COLUMN password_hash VARBINARY(60) NULL AFTER avatar_url`); err != nil {
+			return fmt.Errorf("add users password column: %w", err)
 		}
 	}
 	var errorDetailColumnCount int
@@ -173,10 +183,11 @@ func (s *Store) ConsumeEmailCode(ctx context.Context, email, code string) error 
 }
 
 type User struct {
-	ID        int64  `json:"-"`
-	Email     string `json:"email"`
-	Nickname  string `json:"nickname"`
-	AvatarURL string `json:"avatar"`
+	ID          int64  `json:"-"`
+	Email       string `json:"email"`
+	Nickname    string `json:"nickname"`
+	AvatarURL   string `json:"avatar"`
+	HasPassword bool   `json:"has_password"`
 }
 
 func (s *Store) CreateSession(ctx context.Context, email, nickname, token string, expires time.Time) (*User, error) {
@@ -185,7 +196,7 @@ func (s *Store) CreateSession(ctx context.Context, email, nickname, token string
 		return nil, err
 	}
 	user := new(User)
-	if err = s.DB.QueryRowContext(ctx, `SELECT id,email,nickname,avatar_url FROM users WHERE email=?`, email).Scan(&user.ID, &user.Email, &user.Nickname, &user.AvatarURL); err != nil {
+	if err = s.DB.QueryRowContext(ctx, `SELECT id,email,nickname,avatar_url,password_hash IS NOT NULL AND LENGTH(password_hash)>0 FROM users WHERE email=?`, email).Scan(&user.ID, &user.Email, &user.Nickname, &user.AvatarURL, &user.HasPassword); err != nil {
 		return nil, err
 	}
 	h := Hash(token)
@@ -195,11 +206,47 @@ func (s *Store) CreateSession(ctx context.Context, email, nickname, token string
 
 func (s *Store) GetUser(ctx context.Context, id int64) (*User, error) {
 	user := new(User)
-	err := s.DB.QueryRowContext(ctx, `SELECT id,email,nickname,avatar_url FROM users WHERE id=?`, id).Scan(&user.ID, &user.Email, &user.Nickname, &user.AvatarURL)
+	err := s.DB.QueryRowContext(ctx, `SELECT id,email,nickname,avatar_url,password_hash IS NOT NULL AND LENGTH(password_hash)>0 FROM users WHERE id=?`, id).Scan(&user.ID, &user.Email, &user.Nickname, &user.AvatarURL, &user.HasPassword)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return user, err
+}
+
+func (s *Store) GetUserPassword(ctx context.Context, email string) (*User, []byte, error) {
+	user := new(User)
+	var passwordHash []byte
+	err := s.DB.QueryRowContext(ctx, `SELECT id,email,nickname,avatar_url,password_hash IS NOT NULL AND LENGTH(password_hash)>0,password_hash FROM users WHERE email=?`, email).Scan(&user.ID, &user.Email, &user.Nickname, &user.AvatarURL, &user.HasPassword, &passwordHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrNotFound
+	}
+	return user, passwordHash, err
+}
+
+func (s *Store) GetPasswordHash(ctx context.Context, id int64) ([]byte, error) {
+	var passwordHash []byte
+	err := s.DB.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id=?`, id).Scan(&passwordHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return passwordHash, err
+}
+
+func (s *Store) SetPasswordHash(ctx context.Context, id int64, passwordHash []byte) error {
+	result, err := s.DB.ExecContext(ctx, `UPDATE users SET password_hash=? WHERE id=?`, passwordHash, id)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateUserSession(ctx context.Context, userID int64, token string, expires time.Time) error {
+	h := Hash(token)
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)`, h[:], userID, expires)
+	return err
 }
 
 func (s *Store) UpdateUser(ctx context.Context, id int64, nickname, avatarURL string) (*User, error) {

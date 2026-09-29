@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
 	"mirror/server/internal/database"
 )
 
@@ -111,7 +112,49 @@ func (a *EmailAuth) Verify(ctx context.Context, email, code string) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"token": token, "email": user.Email, "nickname": user.Nickname, "avatar": user.AvatarURL}, nil
+	return loginResult(token, user), nil
+}
+
+func (a *EmailAuth) PasswordLogin(ctx context.Context, email, password string) (map[string]string, error) {
+	email, err := normalizeEmail(email)
+	if err != nil || password == "" {
+		return nil, fmt.Errorf("invalid_credentials")
+	}
+	user, passwordHash, err := a.Repo.GetUserPassword(ctx, email)
+	if err != nil || len(passwordHash) == 0 || bcrypt.CompareHashAndPassword(passwordHash, []byte(password)) != nil {
+		return nil, fmt.Errorf("invalid_credentials")
+	}
+	var tokenBytes [32]byte
+	if _, err = rand.Read(tokenBytes[:]); err != nil {
+		return nil, fmt.Errorf("token_generation_failed")
+	}
+	token := hex.EncodeToString(tokenBytes[:])
+	if err = a.Repo.CreateUserSession(ctx, user.ID, token, time.Now().UTC().Add(30*24*time.Hour)); err != nil {
+		return nil, err
+	}
+	return loginResult(token, user), nil
+}
+
+func (a *EmailAuth) SetPassword(ctx context.Context, userID int64, currentPassword, newPassword string) error {
+	if len(newPassword) < 8 || len(newPassword) > 72 {
+		return fmt.Errorf("invalid_password")
+	}
+	passwordHash, err := a.Repo.GetPasswordHash(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if len(passwordHash) > 0 && bcrypt.CompareHashAndPassword(passwordHash, []byte(currentPassword)) != nil {
+		return fmt.Errorf("invalid_current_password")
+	}
+	passwordHash, err = bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return a.Repo.SetPasswordHash(ctx, userID, passwordHash)
+}
+
+func loginResult(token string, user *database.User) map[string]string {
+	return map[string]string{"token": token, "email": user.Email, "nickname": user.Nickname, "avatar": user.AvatarURL}
 }
 func (a *EmailAuth) Authenticate(ctx context.Context, header string) (int64, bool) {
 	if a == nil || !strings.HasPrefix(header, "Bearer ") {
