@@ -1,0 +1,6 @@
+.git
+.env
+data
+mirror-api
+*.exe
+*.log
