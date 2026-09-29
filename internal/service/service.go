@@ -61,8 +61,16 @@ func (s *Service) Get(ctx context.Context, userID int64, id string) (*domain.Con
 	v, err := s.repo.GetConsultation(ctx, userID, id)
 	return v, err == nil
 }
-func (s *Service) List(ctx context.Context, userID int64) ([]*domain.Consultation, error) {
-	return s.repo.ListConsultations(ctx, userID)
+func (s *Service) List(ctx context.Context, userID int64, page, pageSize int, module string) ([]*domain.Consultation, int64, []string, error) {
+	items, total, err := s.repo.ListConsultations(ctx, userID, page, pageSize, module)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	completedModules, err := s.repo.SucceededModules(ctx, userID)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return items, total, completedModules, nil
 }
 func (s *Service) ResumePending(ctx context.Context) error {
 	items, err := s.repo.Pending(ctx)

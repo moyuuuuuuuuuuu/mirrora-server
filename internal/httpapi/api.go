@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -200,12 +201,39 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 		problem(w, 401, "login_required")
 		return
 	}
-	items, err := a.Service.List(r.Context(), userID)
+	page, err := positiveIntQuery(r, "page", 1)
+	if err != nil {
+		problem(w, 400, "invalid_page")
+		return
+	}
+	pageSize, err := positiveIntQuery(r, "page_size", 10)
+	if err != nil || pageSize > 50 {
+		problem(w, 400, "invalid_page_size")
+		return
+	}
+	module := strings.TrimSpace(r.URL.Query().Get("module"))
+	if module != "" && !map[string]bool{"hair": true, "skin": true, "outfit": true, "makeup": true, "tryon": true}[module] {
+		problem(w, 400, "invalid_module")
+		return
+	}
+	items, total, completedModules, err := a.Service.List(r.Context(), userID, page, pageSize, module)
 	if err != nil {
 		problem(w, 500, "storage_error")
 		return
 	}
-	write(w, 200, map[string]any{"items": items})
+	write(w, 200, map[string]any{"items": items, "page": page, "page_size": pageSize, "total": total, "completed_modules": completedModules})
+}
+
+func positiveIntQuery(r *http.Request, name string, fallback int) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 {
+		return 0, fmt.Errorf("invalid %s", name)
+	}
+	return value, nil
 }
 func (a *API) get(w http.ResponseWriter, r *http.Request) {
 	userID, authenticated := a.userID(r)

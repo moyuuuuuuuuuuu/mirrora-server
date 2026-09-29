@@ -257,21 +257,49 @@ func (s *Store) GetByID(ctx context.Context, id string) (*domain.Consultation, e
 	}
 	return v, err
 }
-func (s *Store) ListConsultations(ctx context.Context, userID int64) ([]*domain.Consultation, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+consultationColumns+` FROM consultations WHERE user_id=? ORDER BY created_at DESC LIMIT 100`, userID)
+func (s *Store) ListConsultations(ctx context.Context, userID int64, page, pageSize int, module string) ([]*domain.Consultation, int64, error) {
+	where := ` WHERE user_id=?`
+	args := []any{userID}
+	if module != "" {
+		where += ` AND module=?`
+		args = append(args, module)
+	}
+	var total int64
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM consultations`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	args = append(args, pageSize, (page-1)*pageSize)
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+consultationColumns+` FROM consultations`+where+` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []*domain.Consultation{}
 	for rows.Next() {
 		v, e := scanConsultation(rows)
 		if e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
+}
+
+func (s *Store) SucceededModules(ctx context.Context, userID int64) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT DISTINCT module FROM consultations WHERE user_id=? AND status=?`, userID, domain.StatusSucceeded)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	modules := []string{}
+	for rows.Next() {
+		var module string
+		if err := rows.Scan(&module); err != nil {
+			return nil, err
+		}
+		modules = append(modules, module)
+	}
+	return modules, rows.Err()
 }
 func (s *Store) Pending(ctx context.Context) ([]*domain.Consultation, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT `+consultationColumns+` FROM consultations WHERE status IN ('queued','running')`)
