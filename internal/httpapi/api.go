@@ -16,13 +16,14 @@ import (
 )
 
 type API struct {
-	Service    *service.Service
-	Store      storage.Store
-	UserPrefix string
-	MaxUpload  int64
-	LocalDir   string
-	Origins    map[string]bool
-	EmailAuth  *EmailAuth
+	Service      *service.Service
+	Store        storage.Store
+	AvatarPrefix string
+	UploadPrefix string
+	MaxUpload    int64
+	LocalDir     string
+	Origins      map[string]bool
+	EmailAuth    *EmailAuth
 }
 
 func (a *API) Handler() http.Handler {
@@ -144,8 +145,16 @@ func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 		problem(w, 415, "unsupported_photo_type")
 		return
 	}
+	kind := strings.TrimSpace(r.FormValue("kind"))
+	prefix := strings.Trim(a.UploadPrefix, "/")
+	if kind == "avatar" {
+		prefix = strings.Trim(a.AvatarPrefix, "/")
+	} else if kind != "" && kind != "upload" {
+		problem(w, 422, "invalid_asset_kind")
+		return
+	}
 	reader := io.MultiReader(strings.NewReader(string(head[:n])), f)
-	key := fmt.Sprintf("%s/%d/%s/%d-%s.%s", strings.Trim(a.UserPrefix, "/"), userID, time.Now().Format("2006/01"), time.Now().UnixNano(), safe(h.Filename), ext)
+	key := fmt.Sprintf("%s/%d/%s/%d-%s.%s", prefix, userID, time.Now().Format("2006/01"), time.Now().UnixNano(), safe(h.Filename), ext)
 	u, err := a.Store.Put(r.Context(), key, reader, h.Size, ct, "private, max-age=0")
 	if err != nil {
 		problem(w, 500, "storage_error")

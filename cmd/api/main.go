@@ -45,11 +45,11 @@ func main() {
 	for _, o := range c.AllowedOrigins {
 		origins[o] = true
 	}
-	svc := service.New(repo, c.WorkflowIDs, coze.Client{Token: c.CozeToken}, store, c.BOSUserPrefix)
+	svc := service.New(repo, c.WorkflowIDs, coze.Client{Token: c.CozeToken}, store, c.BOSResultPrefix)
 	if err = svc.ResumePending(context.Background()); err != nil {
 		log.Fatal(err)
 	}
-	api := &httpapi.API{Service: svc, Store: store, UserPrefix: c.BOSUserPrefix, MaxUpload: c.MaxUploadBytes, LocalDir: localDir, Origins: origins, EmailAuth: httpapi.NewEmailAuth(repo, c.SMTPHost, c.SMTPPort, c.SMTPUsername, c.SMTPPassword, c.SMTPFrom)}
+	api := &httpapi.API{Service: svc, Store: store, AvatarPrefix: c.BOSAvatarPrefix, UploadPrefix: c.BOSUploadPrefix, MaxUpload: c.MaxUploadBytes, LocalDir: localDir, Origins: origins, EmailAuth: httpapi.NewEmailAuth(repo, c.SMTPHost, c.SMTPPort, c.SMTPUsername, c.SMTPPassword, c.SMTPFrom)}
 	srv := &http.Server{Addr: c.Addr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 10 * time.Minute, IdleTimeout: 60 * time.Second}
 	log.Printf("mirror api listening on %s", c.Addr)
 	log.Fatal(srv.ListenAndServe())

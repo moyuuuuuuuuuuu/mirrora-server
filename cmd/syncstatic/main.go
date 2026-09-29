@@ -6,15 +6,14 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"mirror/server/internal/config"
 	"mirror/server/internal/storage"
 )
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: syncstatic <dist-directory> <release>")
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: syncstatic <dist-directory>")
 		os.Exit(2)
 	}
 	c, err := config.Load()
@@ -32,20 +31,31 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	release := strings.Trim(os.Args[2], "/\\")
-	if release == "" || strings.Contains(release, "..") {
-		panic("invalid release")
-	}
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() {
-			return nil
-		}
 		rel, e := filepath.Rel(root, path)
 		if e != nil {
 			return e
+		}
+		if d.IsDir() {
+			if rel != "." && rel != "assets" && rel != "static" && filepath.Dir(rel) == "." {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		top := rel
+		if i := len(rel); i > 0 {
+			for j, r := range rel {
+				if r == filepath.Separator {
+					top = rel[:j]
+					break
+				}
+			}
+		}
+		if top != "assets" && top != "static" {
+			return nil
 		}
 		f, e := os.Open(path)
 		if e != nil {
@@ -60,7 +70,7 @@ func main() {
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
-		key := strings.Trim(c.BOSStaticPrefix, "/") + "/" + release + "/" + filepath.ToSlash(rel)
+		key := filepath.ToSlash(rel)
 		_, e = s.Put(context.Background(), key, f, info.Size(), ct, "public, max-age=31536000, immutable")
 		if e == nil {
 			fmt.Println(key)

@@ -17,15 +17,15 @@ import (
 )
 
 type Service struct {
-	repo       *database.Store
-	workflows  map[string]string
-	coze       coze.Client
-	store      storage.Store
-	userPrefix string
+	repo         *database.Store
+	workflows    map[string]string
+	coze         coze.Client
+	store        storage.Store
+	resultPrefix string
 }
 
-func New(repo *database.Store, workflows map[string]string, c coze.Client, s storage.Store, prefix string) *Service {
-	return &Service{repo: repo, workflows: workflows, coze: c, store: s, userPrefix: strings.Trim(prefix, "/")}
+func New(repo *database.Store, workflows map[string]string, c coze.Client, s storage.Store, resultPrefix string) *Service {
+	return &Service{repo: repo, workflows: workflows, coze: c, store: s, resultPrefix: strings.Trim(resultPrefix, "/")}
 }
 func id() string { b := make([]byte, 12); _, _ = rand.Read(b); return hex.EncodeToString(b) }
 func (s *Service) Create(ctx context.Context, userID int64, module, photoURL, garmentURL, presentation, preferences string, includeBeauty, consent bool) (*domain.Consultation, error) {
@@ -125,7 +125,7 @@ func (s *Service) run(id string) {
 					} else if strings.Contains(ct, "webp") {
 						ext = "webp"
 					}
-					key := fmt.Sprintf("%s/%s/%s/result.%s", s.userPrefix, time.Now().Format("2006/01"), id, ext)
+					key := fmt.Sprintf("%s/%s/%s/result.%s", s.resultPrefix, time.Now().Format("2006/01"), id, ext)
 					if u, e := s.store.Put(ctx, key, resp.Body, resp.ContentLength, ct, "private, max-age=0"); e == nil {
 						image = u
 					}
