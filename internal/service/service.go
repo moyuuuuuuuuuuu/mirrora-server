@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"strings"
 	"time"
 
@@ -95,11 +95,7 @@ func (s *Service) run(id string) {
 		log.Printf("start consultation %s: %v", id, err)
 		return
 	}
-	params := map[string]any{"photo_url": item.PhotoURL, "gender": item.Presentation, "presentation": item.Presentation, "preferences": item.Preferences, "adult_confirmed": true, "include_beauty": item.IncludeBeauty}
-	if item.Module == "tryon" {
-		params["garment_url"] = item.GarmentURL
-		params["garment_type"] = "auto"
-	}
+	params := workflowParameters(item)
 	r, err := s.coze.Run(ctx, s.workflows[item.Module], params)
 	if err != nil {
 		item.Status = domain.StatusFailed
@@ -110,28 +106,16 @@ func (s *Service) run(id string) {
 		s.save(item)
 		return
 	}
-	image := r.Image
-	if strings.HasPrefix(image, "https://") {
-		req, e := http.NewRequestWithContext(ctx, http.MethodGet, image, nil)
-		if e == nil {
-			resp, e := http.DefaultClient.Do(req)
-			if e == nil {
-				defer resp.Body.Close()
-				if resp.StatusCode/100 == 2 && resp.ContentLength > 0 && resp.ContentLength <= 20<<20 {
-					ct := resp.Header.Get("Content-Type")
-					ext := "jpg"
-					if strings.Contains(ct, "png") {
-						ext = "png"
-					} else if strings.Contains(ct, "webp") {
-						ext = "webp"
-					}
-					key := fmt.Sprintf("%s/%s/%s/result.%s", s.resultPrefix, time.Now().Format("2006/01"), id, ext)
-					if u, e := s.store.Put(ctx, key, resp.Body, resp.ContentLength, ct, "private, max-age=0"); e == nil {
-						image = u
-					}
-				}
-			}
-		}
+	image, err := persistResultImage(ctx, s.coze.HTTP, s.store, s.resultPrefix, item.ID, r.Image)
+	trace, _ := json.Marshal(map[string]string{"workflow_id": s.workflows[item.Module], "execute_id": r.ExecuteID, "debug_url": r.DebugURL})
+	item.WorkflowTrace = string(trace)
+	if err != nil {
+		item.Status = domain.StatusFailed
+		item.ErrorCode = err.Error()
+		item.Analysis = r.Analysis
+		item.ErrorDetail = "workflow returned advice, but its result image could not be verified and saved"
+		s.save(item)
+		return
 	}
 	item.Status = domain.StatusSucceeded
 	item.Analysis = r.Analysis

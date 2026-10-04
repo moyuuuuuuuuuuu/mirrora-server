@@ -121,6 +121,15 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("add consultations error detail column: %w", err)
 		}
 	}
+	var traceColumnCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='consultations' AND COLUMN_NAME='workflow_trace'`).Scan(&traceColumnCount); err != nil {
+		return fmt.Errorf("inspect consultations workflow trace column: %w", err)
+	}
+	if traceColumnCount == 0 {
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE consultations ADD COLUMN workflow_trace TEXT NOT NULL AFTER error_detail`); err != nil {
+			return fmt.Errorf("add consultations workflow trace column: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -278,17 +287,17 @@ func (s *Store) Authenticate(ctx context.Context, token string) (int64, bool) {
 }
 
 func (s *Store) InsertConsultation(ctx context.Context, v *domain.Consultation) error {
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO consultations(id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.ID, v.UserID, v.Module, v.PhotoURL, v.GarmentURL, v.Presentation, v.Preferences, v.IncludeBeauty, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.CreatedAt, v.UpdatedAt)
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO consultations(id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,workflow_trace,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.ID, v.UserID, v.Module, v.PhotoURL, v.GarmentURL, v.Presentation, v.Preferences, v.IncludeBeauty, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.CreatedAt, v.UpdatedAt)
 	return err
 }
 
 func scanConsultation(row interface{ Scan(...any) error }) (*domain.Consultation, error) {
 	v := new(domain.Consultation)
-	err := row.Scan(&v.ID, &v.UserID, &v.Module, &v.PhotoURL, &v.GarmentURL, &v.Presentation, &v.Preferences, &v.IncludeBeauty, &v.Status, &v.Analysis, &v.ResultImageURL, &v.ErrorCode, &v.ErrorDetail, &v.CreatedAt, &v.UpdatedAt)
+	err := row.Scan(&v.ID, &v.UserID, &v.Module, &v.PhotoURL, &v.GarmentURL, &v.Presentation, &v.Preferences, &v.IncludeBeauty, &v.Status, &v.Analysis, &v.ResultImageURL, &v.ErrorCode, &v.ErrorDetail, &v.WorkflowTrace, &v.CreatedAt, &v.UpdatedAt)
 	return v, err
 }
 
-const consultationColumns = `id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,created_at,updated_at`
+const consultationColumns = `id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,workflow_trace,created_at,updated_at`
 
 func (s *Store) GetConsultation(ctx context.Context, userID int64, id string) (*domain.Consultation, error) {
 	v, err := scanConsultation(s.DB.QueryRowContext(ctx, `SELECT `+consultationColumns+` FROM consultations WHERE id=? AND user_id=?`, id, userID))
@@ -365,6 +374,6 @@ func (s *Store) Pending(ctx context.Context) ([]*domain.Consultation, error) {
 	return out, rows.Err()
 }
 func (s *Store) UpdateConsultation(ctx context.Context, v *domain.Consultation) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE consultations SET status=?,analysis=?,result_image_url=?,error_code=?,error_detail=?,updated_at=? WHERE id=?`, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.UpdatedAt, v.ID)
+	_, err := s.DB.ExecContext(ctx, `UPDATE consultations SET status=?,analysis=?,result_image_url=?,error_code=?,error_detail=?,workflow_trace=?,updated_at=? WHERE id=?`, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.UpdatedAt, v.ID)
 	return err
 }

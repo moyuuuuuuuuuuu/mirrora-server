@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -17,8 +18,10 @@ type Client struct {
 	HTTP  *http.Client
 }
 type Result struct {
-	Analysis string
-	Image    string
+	Analysis  string
+	Image     string
+	ExecuteID string
+	DebugURL  string
 }
 
 type RunError struct {
@@ -69,10 +72,12 @@ func (c Client) Run(ctx context.Context, workflowID string, params map[string]an
 		return Result{}, &RunError{Code: fmt.Sprintf("coze_http_%d", resp.StatusCode), Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
 	var envelope struct {
-		Code   int             `json:"code"`
-		Msg    string          `json:"msg"`
-		Data   json.RawMessage `json:"data"`
-		Detail struct {
+		ExecuteID string          `json:"execute_id"`
+		DebugURL  string          `json:"debug_url"`
+		Code      int             `json:"code"`
+		Msg       string          `json:"msg"`
+		Data      json.RawMessage `json:"data"`
+		Detail    struct {
 			LogID string `json:"logid"`
 		} `json:"detail"`
 	}
@@ -104,5 +109,21 @@ func (c Client) Run(ctx context.Context, workflowID string, params map[string]an
 	if data.Analysis == "" {
 		return Result{}, &RunError{Code: "coze_output_mismatch", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
-	return Result{Analysis: data.Analysis, Image: strings.TrimSpace(data.Image)}, nil
+	image := strings.TrimSpace(data.Image)
+	if image == "" {
+		return Result{}, &RunError{Code: "coze_image_missing", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
+	}
+	u, err := url.Parse(image)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return Result{}, &RunError{Code: "coze_image_invalid", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
+	}
+	// Explicit missing-photo replies are not personalized analysis, even if an
+	// independent image-generation branch succeeds. Avoid rejecting uncertainty
+	// about lighting or individual features in otherwise valid advice.
+	for _, phrase := range []string{"未接收到您上传照片", "未收到您上传的照片", "未获取到您上传的照片", "未获取到您上传照片", "没有收到您上传的照片"} {
+		if strings.Contains(data.Analysis, phrase) {
+			return Result{}, &RunError{Code: "coze_photo_not_analyzed", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
+		}
+	}
+	return Result{Analysis: data.Analysis, Image: image, ExecuteID: envelope.ExecuteID, DebugURL: envelope.DebugURL}, nil
 }
