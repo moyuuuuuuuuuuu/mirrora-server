@@ -16,14 +16,31 @@ case "$*" in
   *'config --quiet'*) exit 0;;
   *'build --pull server'*) [ "${MIRRORA_TEST_FAIL:-}" != build ]; exit $?;;
   *'--entrypoint sh server'*) printf '%s' "$MIRRORA_TEST_ORIGIN"; exit 0;;
-  *'--entrypoint mirror-sync-static'*) [ "${MIRRORA_TEST_FAIL:-}" != static ]; exit $?;;
+  *'--entrypoint mirror-sync-static'*)
+    asset_dir=
+    for arg in "$@"; do
+      case "$arg" in *:/assets:ro) asset_dir=${arg%:/assets:ro};; esac
+    done
+    [ -n "$asset_dir" ] && [ -f "$asset_dir/static/fixture.txt" ] || exit 1
+    # A root-run test must check mode bits, not root's ability to read files.
+    [ -z "$(find "$asset_dir" -type d ! -perm -005 -print)" ] || exit 1
+    [ -z "$(find "$asset_dir" -type f ! -perm -004 -print)" ] || exit 1
+    [ -z "$(find "$asset_dir" -perm -002 -print)" ] || exit 1
+    [ "${MIRRORA_TEST_FAIL:-}" != static ]; exit $?;;
   *'--entrypoint mirror-private-assets'*) [ "${MIRRORA_TEST_FAIL:-}" != private ]; exit $?;;
 esac
 MOCK
 cat > "$fixture_dir/bin/docker" <<'MOCK'
 #!/bin/sh
 printf 'docker %s\n' "$*" >> "$MIRRORA_TEST_LOG"
-case "$1" in create) echo fixture-container;; esac
+case "$1" in
+  create) echo fixture-container;;
+  cp)
+    mkdir -p "$3/static"
+    printf 'public build asset\n' > "$3/static/fixture.txt"
+    chmod 700 "$3" "$3/static"
+    chmod 600 "$3/static/fixture.txt";;
+esac
 MOCK
 chmod +x "$fixture_dir/bin/"*
 run_case() {
@@ -57,4 +74,4 @@ up_line=$(grep -n 'up -d' "$MIRRORA_TEST_LOG" | cut -d: -f1)
 export MIRRORA_TEST_ORIGIN=
 run_case success
 ! grep -q 'mirror-sync-static' "$MIRRORA_TEST_LOG"
-echo 'Deployment mock tests passed: validation, build/upload failures, privacy failure, cutover order, local static assets.'
+echo 'Deployment mock tests passed: validation, non-root asset permissions, build/upload failures, privacy failure, cutover order, local static assets.'

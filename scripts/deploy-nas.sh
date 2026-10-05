@@ -49,6 +49,9 @@ if [ -n "$ASSET_ORIGIN" ]; then
   UPLOAD_DIR=$(mktemp -d)
   ASSET_CONTAINER=$(docker create mirrora-web:nas)
   docker cp "$ASSET_CONTAINER:/opt/bos-upload/." "$UPLOAD_DIR"
+  # This directory contains only public build assets. Let the non-root uploader
+  # traverse and read them while keeping the container mount read-only.
+  chmod -R a+rX "$UPLOAD_DIR"
   compose run --rm --no-deps -v "$UPLOAD_DIR:/assets:ro" -e BOS_STATIC_PREFIX --entrypoint mirror-sync-static server /assets
 fi
 # Privacy cutover requires a brief maintenance window. A failed check leaves
