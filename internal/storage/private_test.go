@@ -2,11 +2,32 @@ package storage
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestBOSSizeReadsAuthenticatedMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.Header.Get("Authorization") == "" {
+			t.Errorf("expected authenticated HEAD")
+		}
+		w.Header().Set("Content-Length", "5242881")
+	}))
+	defer server.Close()
+	store, err := NewBOS("fixture-ak", "fixture-sk", server.URL, "fixture", "https://fixture.bj.bcebos.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Client.BosContext.PathStyleEnable = true
+	size, err := store.Size(t.Context(), store.Canonical("uploads/12/photo.png"))
+	if err != nil || size != 5242881 {
+		t.Fatalf("metadata size: %d %v", size, err)
+	}
+}
 
 func TestLocalSignaturesAndOwnershipPaths(t *testing.T) {
 	store := Local{PublicBase: "http://localhost:8080", SigningKey: []byte(strings.Repeat("x", 32))}

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -17,6 +18,12 @@ type Client struct {
 	Token string
 	HTTP  *http.Client
 }
+
+// Coze limits each input file independently, including every try-on reference.
+const MaxResourceBytes int64 = 5 << 20
+
+var missingPhoto = regexp.MustCompile(`(?:未(?:接收|收|获取)到|没有收到)(?:您|你)?(?:上传)?(?:的)?(?:待分析)?(?:实拍)?(?:照片|图片)`)
+
 type Result struct {
 	Analysis  string
 	Image     string
@@ -120,10 +127,8 @@ func (c Client) Run(ctx context.Context, workflowID string, params map[string]an
 	// Explicit missing-photo replies are not personalized analysis, even if an
 	// independent image-generation branch succeeds. Avoid rejecting uncertainty
 	// about lighting or individual features in otherwise valid advice.
-	for _, phrase := range []string{"未接收到您上传照片", "未收到您上传的照片", "未获取到您上传的照片", "未获取到您上传照片", "没有收到您上传的照片"} {
-		if strings.Contains(data.Analysis, phrase) {
-			return Result{}, &RunError{Code: "coze_photo_not_analyzed", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
-		}
+	if missingPhoto.MatchString(data.Analysis) {
+		return Result{}, &RunError{Code: "coze_photo_not_analyzed", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
 	return Result{Analysis: data.Analysis, Image: image, ExecuteID: envelope.ExecuteID, DebugURL: envelope.DebugURL}, nil
 }

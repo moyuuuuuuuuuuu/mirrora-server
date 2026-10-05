@@ -89,6 +89,12 @@ func TestPrivateUploadOwnershipAndAdmissionHTTP(t *testing.T) {
 	if w := upload(data.Bytes()[:16]); w.Code != 415 {
 		t.Fatalf("truncated image accepted: %d %s", w.Code, w.Body)
 	}
+	previousLimit := a.MaxUpload
+	a.MaxUpload = 10 << 20
+	if w := upload(make([]byte, coze.MaxResourceBytes+1)); w.Code != 413 || !strings.Contains(w.Body.String(), "coze_resource_too_large") {
+		t.Fatalf("oversized Coze input accepted: %d %s", w.Code, w.Body)
+	}
+	a.MaxUpload = previousLimit
 	w := upload(data.Bytes())
 	if w.Code != 201 {
 		t.Fatalf("upload: %d %s", w.Code, w.Body)
@@ -199,6 +205,9 @@ func TestWorkerPoolExecutesBoundedJobsAndStops(t *testing.T) {
 			t.Fatal(err)
 		}
 		photo := a.Store.(storage.Local).Canonical(fmt.Sprintf("uploads/%d/photo.png", user.ID))
+		if _, err := a.Store.Put(t.Context(), fmt.Sprintf("uploads/%d/photo.png", user.ID), bytes.NewReader(encoded.Bytes()), int64(encoded.Len()), "image/png", "private, no-store"); err != nil {
+			t.Fatal(err)
+		}
 		item, err := svc.Create(t.Context(), user.ID, "hair", photo, "", "不限定", "", false, true, fmt.Sprintf("worker-request-%d", i))
 		if err != nil {
 			t.Fatal(err)

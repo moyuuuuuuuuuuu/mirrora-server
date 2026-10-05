@@ -73,6 +73,9 @@ func (s *Service) Create(ctx context.Context, userID int64, module, photoURL, ga
 	}
 	now := time.Now().UTC()
 	item := &domain.Consultation{ID: id(), UserID: userID, Module: module, PhotoURL: photoURL, GarmentURL: garmentURL, Presentation: presentation, Preferences: preferences, IncludeBeauty: module == "hair" && includeBeauty, Status: domain.StatusQueued, CreatedAt: now, UpdatedAt: now}
+	if err := s.preflight(ctx, item); err != nil {
+		return nil, err
+	}
 	fingerprint := database.Hash(fmt.Sprintf("%q|%q|%q|%q|%q|%t", module, photoURL, garmentURL, presentation, preferences, item.IncludeBeauty))
 	reserved, err := s.repo.ReserveConsultation(ctx, item, requestKey, fingerprint, s.Limits)
 	if err != nil {
@@ -212,30 +215,7 @@ func (s *Service) present(ctx context.Context, v *domain.Consultation) (*domain.
 func (s *Service) run(parent context.Context, item *domain.Consultation) {
 	ctx, cancel := context.WithTimeout(parent, 9*time.Minute)
 	defer cancel()
-	inputs := *item
-	if signer, ok := s.store.(storage.PrivateStore); ok {
-		for _, value := range []*string{&inputs.PhotoURL, &inputs.GarmentURL} {
-			if *value != "" {
-				source, err := s.ownedUpload(item.UserID, *value, "uploads")
-				if err != nil {
-					item.Status = domain.StatusFailed
-					item.ErrorCode = "invalid_asset_owner"
-					s.save(item)
-					return
-				}
-				signed, err := signer.Sign(ctx, source, 15*time.Minute)
-				if err != nil {
-					item.Status = domain.StatusFailed
-					item.ErrorCode = "asset_unavailable"
-					s.save(item)
-					return
-				}
-				*value = signed
-			}
-		}
-	}
-	params := workflowParameters(&inputs)
-	r, err := s.coze.Run(ctx, s.workflows[item.Module], params)
+	r, err := s.executeWorkflow(ctx, item)
 	if err != nil {
 		item.Status = domain.StatusFailed
 		if parent.Err() != nil {
@@ -246,6 +226,9 @@ func (s *Service) run(parent context.Context, item *domain.Consultation) {
 			item.ErrorCode = "workflow_failed"
 		}
 		if _, ok := err.(*coze.RunError); ok {
+			item.ErrorCode = err.Error()
+		}
+		if _, ok := err.(*preflightError); ok {
 			item.ErrorCode = err.Error()
 		}
 		if runErr, ok := err.(*coze.RunError); ok {

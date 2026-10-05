@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/baidubce/bce-sdk-go/services/bos/api"
 	"mirror/server/internal/safehttp"
 )
 
@@ -21,6 +24,37 @@ type PrivateStore interface {
 	Key(string) (string, error)
 	Canonical(string) string
 	Sign(context.Context, string, time.Duration) (string, error)
+	Size(context.Context, string) (int64, error)
+}
+
+func (s *BOS) Size(ctx context.Context, raw string) (int64, error) {
+	key, err := s.Key(raw)
+	if err != nil {
+		return 0, err
+	}
+	// Use a request-local context: SDK WithContext methods mutate shared state.
+	bosContext := *s.Client.BosContext
+	bosContext.Ctx = ctx
+	meta, err := api.GetObjectMeta(s.Client, s.Bucket, key, &bosContext)
+	if err != nil {
+		return 0, fmt.Errorf("asset_unavailable")
+	}
+	return meta.ContentLength, nil
+}
+
+func (s Local) Size(ctx context.Context, raw string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	key, err := s.Key(raw)
+	if err != nil {
+		return 0, err
+	}
+	info, err := os.Stat(filepath.Join(s.Dir, filepath.FromSlash(key)))
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("asset_unavailable")
+	}
+	return info.Size(), nil
 }
 
 func objectKey(raw string, bases ...string) (string, error) {

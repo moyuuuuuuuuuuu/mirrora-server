@@ -26,6 +26,7 @@ func TestRunValidatesWorkflowOutput(t *testing.T) {
 		{"insecure image", "建议", "http://images.test/result.png", "coze_image_invalid", false},
 		{"credentials in URL", "建议", "https://user:password@images.test/result.png", "coze_image_invalid", false},
 		{"hair missing photo", "当前未接收到您上传照片的可见人物特征数据，无法提供方案", "https://images.test/result.png", "coze_photo_not_analyzed", true},
+		{"real hair photo lost in analysis branch", "当前未接收到您上传的待分析实拍照片，无法观察脸部轮廓比例、发际线、头型、发量发质、当前发型等核心可见特征", "https://images.test/result.png", "coze_photo_not_analyzed", true},
 		{"real hair retry missing features", "当前未获取到您上传照片中的人物可见特征信息，无法针对性制定适配的发型方案", "https://images.test/result.png", "coze_photo_not_analyzed", true},
 		{"lighting uncertainty is valid", "照片光线影响判断，发际线部分不可见。建议自然侧分。", "https://images.test/result.png", "", false},
 		{"missing analysis", "  ", "https://images.test/result.png", "coze_output_mismatch", false},

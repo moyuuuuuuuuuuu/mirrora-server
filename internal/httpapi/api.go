@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"mirror/server/internal/coze"
 	"mirror/server/internal/database"
 	"mirror/server/internal/images"
 	"mirror/server/internal/service"
@@ -246,6 +247,15 @@ func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	kind := strings.TrimSpace(r.FormValue("kind"))
+	if kind != "" && kind != "upload" && kind != "avatar" {
+		problem(w, 422, "invalid_asset_kind")
+		return
+	}
+	if kind != "avatar" && h.Size > coze.MaxResourceBytes {
+		problem(w, 413, "coze_resource_too_large")
+		return
+	}
 	if h.Size > a.MaxUpload {
 		problem(w, 413, "photo_too_large")
 		return
@@ -260,13 +270,9 @@ func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 		problem(w, 415, err.Error())
 		return
 	}
-	kind := strings.TrimSpace(r.FormValue("kind"))
 	prefix := strings.Trim(a.UploadPrefix, "/")
 	if kind == "avatar" {
 		prefix = strings.Trim(a.AvatarPrefix, "/")
-	} else if kind != "" && kind != "upload" {
-		problem(w, 422, "invalid_asset_kind")
-		return
 	}
 	reader := bytes.NewReader(data)
 	key := fmt.Sprintf("%s/%d/%s/%d-%s.%s", prefix, userID, time.Now().Format("2006/01"), time.Now().UnixNano(), safe(h.Filename), ext)
@@ -417,6 +423,10 @@ func (a *API) limitLogin(w http.ResponseWriter, r *http.Request, email string) b
 func authProblem(w http.ResponseWriter, err error) {
 	code := err.Error()
 	switch code {
+	case "coze_photo_too_large", "coze_garment_too_large":
+		problem(w, 413, code)
+	case "asset_unavailable":
+		problem(w, 503, code)
 	case "rate_limited", "code_too_frequent", "consultation_quota_exceeded", "consultation_in_progress", "consultation_queue_full":
 		w.Header().Set("Retry-After", "60")
 		problem(w, 429, code)

@@ -14,6 +14,17 @@ The `tryon` module is a separate workflow and accepts `photo_url`, `garment_url`
 
 `mirror_virtual_tryon` v0.0.1 is published. It has not yet been smoke-tested with an authorized real-person photo and garment photo.
 
+## Input resource preflight (2026-10-05)
+
+Before admission and again before calling Coze, validate workflow selection,
+presentation, preference length, resource ownership, and the actual stored file
+size. Each input resource must be non-empty, readable, and no larger than 5 MB
+(5,242,880 bytes); try-on checks the person and garment separately, not their
+combined size. BOS uses authenticated object metadata; local storage uses file
+metadata. Failed checks do not call Coze. Admission failures do not reserve a
+consultation or consume consultation quota. Uploads for consultations enforce the
+same limit, independently of the configurable avatar/upload ceiling.
+
 ## Input/output validation (2026-10-04)
 
 The current API metadata declares `photo_url` (Image), `gender` (String),
