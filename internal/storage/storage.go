@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +17,10 @@ type Store interface {
 	Put(context.Context, string, io.Reader, int64, string, string) (string, error)
 }
 
-type Local struct{ Dir, PublicBase string }
+type Local struct {
+	Dir, PublicBase string
+	SigningKey      []byte
+}
 
 func (s Local) Put(_ context.Context, key string, r io.Reader, _ int64, _ string, _ string) (string, error) {
 	clean := filepath.Clean(filepath.FromSlash(key))
@@ -53,6 +55,8 @@ func NewBOS(ak, sk, endpoint, bucket, publicBase string) (*BOS, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.Config.ConnectionTimeoutInMillis = 20000
+	c.Config.RedirectDisabled = true
 	return &BOS{Client: c, Bucket: bucket, PublicBase: strings.TrimRight(publicBase, "/")}, nil
 }
 func (s *BOS) Put(ctx context.Context, key string, r io.Reader, size int64, contentType, cacheControl string) (string, error) {
@@ -61,8 +65,20 @@ func (s *BOS) Put(ctx context.Context, key string, r io.Reader, size int64, cont
 		return "", err
 	}
 	args := &api.PutObjectArgs{ContentType: contentType, CacheControl: cacheControl}
+	if privateKey(key) {
+		args.CannedAcl = "private"
+	} else if publicKey(key) {
+		args.CannedAcl = "public-read"
+	} else {
+		return "", fmt.Errorf("invalid storage root")
+	}
 	if _, err = s.Client.PutObjectWithContext(ctx, s.Bucket, key, body, args); err != nil {
 		return "", err
 	}
-	return s.PublicBase + "/" + strings.ReplaceAll(url.PathEscape(key), "%2F", "/"), nil
+	if privateKey(key) {
+		if err := s.CheckPrivate(ctx, key); err != nil {
+			return "", err
+		}
+	}
+	return s.Canonical(key), nil
 }

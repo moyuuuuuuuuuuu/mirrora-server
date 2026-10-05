@@ -1,10 +1,11 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -33,7 +34,9 @@ func Open(dsn string) (*Store, error) {
 		return nil, fmt.Errorf("connect mysql: %w", err)
 	}
 	s := &Store{DB: db}
-	if err = s.migrate(ctx); err != nil {
+	migrationCtx, migrationCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer migrationCancel()
+	if err = s.migrate(migrationCtx); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -43,7 +46,25 @@ func Open(dsn string) (*Store, error) {
 func (s *Store) Close() error { return s.DB.Close() }
 
 func (s *Store) migrate(ctx context.Context) error {
+	// Keep the advisory lock on one connection for all DDL operations, so
+	// simultaneous replica starts cannot race column/index creation.
+	conn, err := s.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	var acquired int
+	if err = conn.QueryRowContext(ctx, "SELECT GET_LOCK(CONCAT('mirrora:',LEFT(SHA2(DATABASE(),256),32)),10)").Scan(&acquired); err != nil || acquired != 1 {
+		return fmt.Errorf("cannot acquire migration lock")
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(releaseCtx, "DO RELEASE_LOCK(CONCAT('mirrora:',LEFT(SHA2(DATABASE(),256),32)))")
+	}()
 	statements := []string{
+		`CREATE TABLE IF NOT EXISTS operation_locks(lock_key BINARY(32) NOT NULL PRIMARY KEY) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS rate_limits(limit_key BINARY(32) NOT NULL PRIMARY KEY, uses INT NOT NULL, expires_at DATETIME(6) NOT NULL, INDEX idx_rate_expires(expires_at)) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS users (
 			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			email VARCHAR(254) NOT NULL UNIQUE,
@@ -130,29 +151,54 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("add consultations workflow trace column: %w", err)
 		}
 	}
+
+	for _, column := range []struct{ name, definition string }{
+		{"request_key", "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL"},
+		{"request_hash", "BINARY(32) NULL"},
+	} {
+		var count int
+		if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='consultations' AND COLUMN_NAME=?`, column.name).Scan(&count); err != nil {
+			return err
+		}
+		if count == 0 {
+			if _, err := s.DB.ExecContext(ctx, "ALTER TABLE consultations ADD COLUMN "+column.name+" "+column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	for _, index := range []struct{ name, definition string }{
+		{"idx_consultations_request", "UNIQUE INDEX idx_consultations_request(user_id,request_key)"},
+		{"idx_consultations_created", "INDEX idx_consultations_created(created_at)"},
+	} {
+		var indexCount int
+		if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='consultations' AND INDEX_NAME=?`, index.name).Scan(&indexCount); err != nil {
+			return err
+		}
+		if indexCount == 0 {
+			if _, err := s.DB.ExecContext(ctx, "ALTER TABLE consultations ADD "+index.definition); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
 func Hash(value string) [32]byte { return sha256.Sum256([]byte(value)) }
 
 func (s *Store) SaveEmailCode(ctx context.Context, email string, hash [32]byte, expiresAt, sentAt time.Time, ip string) error {
-	var last time.Time
-	err := s.DB.QueryRowContext(ctx, `SELECT sent_at FROM email_codes WHERE email=?`, email).Scan(&last)
-	if err == nil && sentAt.Sub(last) < time.Minute {
-		return fmt.Errorf("code_too_frequent")
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	var recent int
-	if err = s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM email_codes WHERE request_ip=? AND sent_at>?`, ip, sentAt.Add(-time.Hour)).Scan(&recent); err != nil {
+	defer tx.Rollback()
+	if err = takeLimits(ctx, tx, sentAt, []Limit{{"email:cooldown:" + email, 1, time.Minute}, {"email:ip:" + ip, 10, time.Hour}, {"email:global", 100, time.Hour}}); err != nil {
 		return err
 	}
-	if recent >= 10 {
-		return fmt.Errorf("rate_limited")
+	_, err = tx.ExecContext(ctx, `INSERT INTO email_codes(email,code_hash,expires_at,sent_at,attempts,request_ip) VALUES(?,?,?,?,0,?) ON DUPLICATE KEY UPDATE code_hash=VALUES(code_hash),expires_at=VALUES(expires_at),sent_at=VALUES(sent_at),attempts=0,request_ip=VALUES(request_ip)`, email, hash[:], expiresAt, sentAt, ip)
+	if err != nil {
+		return err
 	}
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO email_codes(email,code_hash,expires_at,sent_at,attempts,request_ip) VALUES(?,?,?,?,0,?) ON DUPLICATE KEY UPDATE code_hash=VALUES(code_hash),expires_at=VALUES(expires_at),sent_at=VALUES(sent_at),attempts=0,request_ip=VALUES(request_ip)`, email, hash[:], expiresAt, sentAt, ip)
-	return err
+	return tx.Commit()
 }
 
 func (s *Store) DeleteEmailCode(ctx context.Context, email string) {
@@ -180,7 +226,7 @@ func (s *Store) ConsumeEmailCode(ctx context.Context, email, code string) error 
 		return fmt.Errorf("invalid_or_expired_code")
 	}
 	want := Hash(code)
-	if hex.EncodeToString(hash) != hex.EncodeToString(want[:]) {
+	if subtle.ConstantTimeCompare(hash, want[:]) != 1 {
 		_, _ = tx.ExecContext(ctx, `UPDATE email_codes SET attempts=attempts+1 WHERE email=?`, email)
 		_ = tx.Commit()
 		return fmt.Errorf("invalid_or_expired_code")
@@ -208,8 +254,7 @@ func (s *Store) CreateSession(ctx context.Context, email, nickname, token string
 	if err = s.DB.QueryRowContext(ctx, `SELECT id,email,nickname,avatar_url,password_hash IS NOT NULL AND LENGTH(password_hash)>0 FROM users WHERE email=?`, email).Scan(&user.ID, &user.Email, &user.Nickname, &user.AvatarURL, &user.HasPassword); err != nil {
 		return nil, err
 	}
-	h := Hash(token)
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)`, h[:], user.ID, expires)
+	err = s.CreateUserSession(ctx, user.ID, token, expires)
 	return user, err
 }
 
@@ -241,30 +286,64 @@ func (s *Store) GetPasswordHash(ctx context.Context, id int64) ([]byte, error) {
 	return passwordHash, err
 }
 
-func (s *Store) SetPasswordHash(ctx context.Context, id int64, passwordHash []byte) error {
-	result, err := s.DB.ExecContext(ctx, `UPDATE users SET password_hash=? WHERE id=?`, passwordHash, id)
+func (s *Store) SetPasswordHash(ctx context.Context, id int64, passwordHash []byte, expected ...[]byte) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if affected, _ := result.RowsAffected(); affected == 0 {
-		return ErrNotFound
+	defer tx.Rollback()
+	if err = lock(ctx, tx, fmt.Sprintf("user:%d", id)); err != nil {
+		return err
 	}
-	return nil
+	var current []byte
+	if err = tx.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE id=? FOR UPDATE", id).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if len(expected) > 0 && !bytes.Equal(current, expected[0]) {
+		return fmt.Errorf("invalid_current_password")
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE users SET password_hash=? WHERE id=?`, passwordHash, id)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id=?", id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-func (s *Store) CreateUserSession(ctx context.Context, userID int64, token string, expires time.Time) error {
+func (s *Store) CreateUserSession(ctx context.Context, userID int64, token string, expires time.Time, expected ...[]byte) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = lock(ctx, tx, fmt.Sprintf("user:%d", userID)); err != nil {
+		return err
+	}
+	if len(expected) > 0 {
+		var current []byte
+		if err = tx.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE id=? FOR UPDATE", userID).Scan(&current); err != nil {
+			return err
+		}
+		if !bytes.Equal(current, expected[0]) {
+			return fmt.Errorf("invalid_credentials")
+		}
+	}
 	h := Hash(token)
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)`, h[:], userID, expires)
-	return err
+	if _, err = tx.ExecContext(ctx, `INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)`, h[:], userID, expires); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) UpdateUser(ctx context.Context, id int64, nickname, avatarURL string) (*User, error) {
-	result, err := s.DB.ExecContext(ctx, `UPDATE users SET nickname=?,avatar_url=? WHERE id=?`, nickname, avatarURL, id)
+	_, err := s.DB.ExecContext(ctx, `UPDATE users SET nickname=?,avatar_url=? WHERE id=?`, nickname, avatarURL, id)
 	if err != nil {
 		return nil, err
-	}
-	if affected, _ := result.RowsAffected(); affected == 0 {
-		return nil, ErrNotFound
 	}
 	return s.GetUser(ctx, id)
 }
@@ -374,6 +453,6 @@ func (s *Store) Pending(ctx context.Context) ([]*domain.Consultation, error) {
 	return out, rows.Err()
 }
 func (s *Store) UpdateConsultation(ctx context.Context, v *domain.Consultation) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE consultations SET status=?,analysis=?,result_image_url=?,error_code=?,error_detail=?,workflow_trace=?,updated_at=? WHERE id=?`, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.UpdatedAt, v.ID)
+	_, err := s.DB.ExecContext(ctx, `UPDATE consultations SET status=?,analysis=?,result_image_url=?,error_code=?,error_detail=?,workflow_trace=?,updated_at=? WHERE id=? AND status='running'`, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.UpdatedAt, v.ID)
 	return err
 }

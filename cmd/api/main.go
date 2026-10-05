@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -36,21 +40,45 @@ func main() {
 		store, err = storage.NewBOS(c.BOSAccessKey, c.BOSSecretKey, c.BOSEndpoint, c.BOSBucket, c.BOSPublicBaseURL)
 	} else {
 		localDir = c.LocalStorageDir
-		store = storage.Local{Dir: c.LocalStorageDir, PublicBase: c.PublicBaseURL}
+		key := make([]byte, 32)
+		if _, err = rand.Read(key); err != nil {
+			log.Fatal(err)
+		}
+		store = storage.Local{Dir: c.LocalStorageDir, PublicBase: c.PublicBaseURL, SigningKey: key}
 	}
 	if err != nil {
 		log.Fatal(err)
+	}
+	if bos, ok := store.(*storage.BOS); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		err = bos.VerifyPrivacy(ctx)
+		cancel()
+		if err != nil {
+			log.Fatal("BOS privacy check failed; restrict anonymous user-asset access before starting")
+		}
 	}
 	origins := map[string]bool{}
 	for _, o := range c.AllowedOrigins {
 		origins[o] = true
 	}
 	svc := service.New(repo, c.WorkflowIDs, coze.Client{Token: c.CozeToken}, store, c.BOSResultPrefix)
-	if err = svc.ResumePending(context.Background()); err != nil {
-		log.Fatal(err)
-	}
-	api := &httpapi.API{Service: svc, Store: store, AvatarPrefix: c.BOSAvatarPrefix, UploadPrefix: c.BOSUploadPrefix, MaxUpload: c.MaxUploadBytes, LocalDir: localDir, Origins: origins, EmailAuth: httpapi.NewEmailAuth(repo, c.SMTPHost, c.SMTPPort, c.SMTPUsername, c.SMTPPassword, c.SMTPFrom)}
+	svc.Limits = c.ConsultationLimits
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	svc.Start(ctx)
+	api := &httpapi.API{Service: svc, Store: store, AvatarPrefix: c.BOSAvatarPrefix, UploadPrefix: c.BOSUploadPrefix, MaxUpload: c.MaxUploadBytes, TrustedProxies: c.TrustedProxies, LocalDir: localDir, Origins: origins, EmailAuth: httpapi.NewEmailAuth(repo, c.SMTPHost, c.SMTPPort, c.SMTPUsername, c.SMTPPassword, c.SMTPFrom)}
 	srv := &http.Server{Addr: c.Addr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 10 * time.Minute, IdleTimeout: 60 * time.Second}
 	log.Printf("mirror api listening on %s", c.Addr)
-	log.Fatal(srv.ListenAndServe())
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	if err = srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Print(err)
+		stop()
+	}
+	stop()
+	svc.Wait()
 }

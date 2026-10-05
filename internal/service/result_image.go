@@ -10,17 +10,17 @@ import (
 	"strings"
 	"time"
 
+	"mirror/server/internal/images"
+	"mirror/server/internal/safehttp"
 	"mirror/server/internal/storage"
 )
 
 func persistResultImage(ctx context.Context, client *http.Client, store storage.Store, prefix, id, image string) (string, error) {
 	u, err := url.Parse(image)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || safehttp.Validate(u) != nil {
 		return "", fmt.Errorf("coze_image_invalid")
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
-	}
+	client = safehttp.Client(client)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, image, nil)
 	if err != nil {
 		return "", fmt.Errorf("result_image_unavailable")
@@ -40,9 +40,8 @@ func persistResultImage(ctx context.Context, client *http.Client, store storage.
 	if err != nil || len(data) == 0 || len(data) > maxBytes {
 		return "", fmt.Errorf("result_image_unavailable")
 	}
-	ct := http.DetectContentType(data)
-	ext := map[string]string{"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[ct]
-	if ext == "" {
+	ct, ext, err := images.Validate(data)
+	if err != nil {
 		return "", fmt.Errorf("result_image_invalid")
 	}
 	key := fmt.Sprintf("%s/%s/%s/result.%s", strings.Trim(prefix, "/"), time.Now().UTC().Format("2006/01"), id, ext)

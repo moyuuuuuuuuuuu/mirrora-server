@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"strings"
@@ -34,7 +36,11 @@ func (s *testStore) Put(_ context.Context, key string, r io.Reader, size int64, 
 	return "https://bos.test/" + key, nil
 }
 func TestPersistResultImage(t *testing.T) {
-	png := []byte("\x89PNG\r\n\x1a\nimage-data")
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	png := encoded.Bytes()
 	for _, tc := range []struct {
 		name      string
 		status    int
@@ -46,6 +52,7 @@ func TestPersistResultImage(t *testing.T) {
 		{"image", 200, png, int64(len(png)), false, ""},
 		{"chunked image", 200, png, -1, false, ""},
 		{"HTML masquerading as image", 200, []byte("<!DOCTYPE html><html>login</html>"), 30, false, "result_image_invalid"},
+		{"signature without decodable image", 200, []byte("\x89PNG\r\n\x1a\nimage-data"), 18, false, "result_image_invalid"},
 		{"empty", 200, nil, 0, false, "result_image_unavailable"},
 		{"expired", 403, png, int64(len(png)), false, "result_image_unavailable"},
 		{"too large", 200, png, 21 << 20, false, "result_image_unavailable"},

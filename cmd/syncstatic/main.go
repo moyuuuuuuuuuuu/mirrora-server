@@ -6,6 +6,9 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
 
 	"mirror/server/internal/config"
 	"mirror/server/internal/storage"
@@ -26,6 +29,10 @@ func main() {
 	s, err := storage.NewBOS(c.BOSAccessKey, c.BOSSecretKey, c.BOSEndpoint, c.BOSBucket, c.BOSPublicBaseURL)
 	if err != nil {
 		panic(err)
+	}
+	prefix := strings.Trim(os.Getenv("BOS_STATIC_PREFIX"), "/")
+	if prefix != "" && !regexp.MustCompile(`^releases/[a-zA-Z0-9_-]+$`).MatchString(prefix) {
+		panic("BOS_STATIC_PREFIX must be releases/<release-id>")
 	}
 	root, err := filepath.Abs(os.Args[1])
 	if err != nil {
@@ -71,7 +78,14 @@ func main() {
 			ct = "application/octet-stream"
 		}
 		key := filepath.ToSlash(rel)
-		_, e = s.Put(context.Background(), key, f, info.Size(), ct, "public, max-age=31536000, immutable")
+		cache := "public, max-age=300, must-revalidate"
+		if prefix != "" {
+			key = prefix + "/" + key
+			cache = "public, max-age=31536000, immutable"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_, e = s.Put(ctx, key, f, info.Size(), ct, cache)
 		if e == nil {
 			fmt.Println(key)
 		}

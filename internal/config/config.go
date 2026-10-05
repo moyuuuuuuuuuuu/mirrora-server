@@ -2,9 +2,13 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+
+	"mirror/server/internal/database"
 )
 
 type Config struct {
@@ -19,6 +23,8 @@ type Config struct {
 	WorkflowIDs                                         map[string]string
 	AllowedOrigins                                      []string
 	MaxUploadBytes                                      int64
+	ConsultationLimits                                  database.ConsultationLimits
+	TrustedProxies                                      []netip.Prefix
 }
 
 func Load() (Config, error) {
@@ -51,6 +57,41 @@ func Load() (Config, error) {
 	}
 	if c.DatabaseDSN == "" {
 		return Config{}, fmt.Errorf("DATABASE_DSN is required")
+	}
+	c.ConsultationLimits = database.ConsultationLimits{PerUserDaily: 10, GlobalDaily: 100, PerUserActive: 1, QueueSize: 50, Concurrency: 2}
+	for _, entry := range []struct {
+		name  string
+		value *int
+		max   int
+	}{
+		{"CONSULTATION_USER_DAILY_LIMIT", &c.ConsultationLimits.PerUserDaily, 1000},
+		{"CONSULTATION_GLOBAL_DAILY_LIMIT", &c.ConsultationLimits.GlobalDaily, 100000},
+		{"CONSULTATION_USER_ACTIVE_LIMIT", &c.ConsultationLimits.PerUserActive, 10},
+		{"CONSULTATION_QUEUE_LIMIT", &c.ConsultationLimits.QueueSize, 1000},
+		{"CONSULTATION_CONCURRENCY", &c.ConsultationLimits.Concurrency, 20},
+	} {
+		if raw := os.Getenv(entry.name); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 1 || v > entry.max {
+				return Config{}, fmt.Errorf("%s must be 1..%d", entry.name, entry.max)
+			}
+			*entry.value = v
+		}
+	}
+	for _, raw := range split(os.Getenv("TRUSTED_PROXY_CIDRS")) {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid TRUSTED_PROXY_CIDRS")
+		}
+		c.TrustedProxies = append(c.TrustedProxies, p)
+	}
+	if c.StorageDriver == "bos" {
+		for _, raw := range []string{c.BOSEndpoint, c.BOSPublicBaseURL} {
+			u, err := url.Parse(raw)
+			if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" {
+				return Config{}, fmt.Errorf("BOS endpoints must be HTTPS origins")
+			}
+		}
 	}
 	return c, nil
 }

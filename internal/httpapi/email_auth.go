@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net"
 	"net/mail"
 	"net/smtp"
 	"strings"
@@ -27,6 +28,9 @@ func NewEmailAuth(repo *database.Store, host, port, username, password, from str
 }
 func normalizeEmail(value string) (string, error) {
 	value = strings.ToLower(strings.TrimSpace(value))
+	if len(value) > 254 {
+		return "", fmt.Errorf("invalid_email")
+	}
 	address, err := mail.ParseAddress(value)
 	if err != nil || address.Address != value || len(value) > 254 {
 		return "", fmt.Errorf("invalid_email")
@@ -52,27 +56,49 @@ func (a *EmailAuth) Send(ctx context.Context, email, ip string) error {
 		return err
 	}
 	body := []byte("From: " + a.From + "\r\nTo: " + email + "\r\nSubject: Mirror verification code\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nYour verification code is " + code + ". It expires in 10 minutes.\r\n")
-	if err = a.sendMail(email, body); err != nil {
+	if err = a.sendMail(ctx, email, body); err != nil {
 		log.Printf("SMTP send failed: %v", err)
 		a.Repo.DeleteEmailCode(ctx, email)
 		return fmt.Errorf("email_send_failed")
 	}
 	return nil
 }
-func (a *EmailAuth) sendMail(recipient string, body []byte) error {
+func (a *EmailAuth) sendMail(ctx context.Context, recipient string, body []byte) error {
 	auth := smtp.PlainAuth("", a.Username, a.Password, a.Host)
-	if a.Port != "465" {
-		return smtp.SendMail(a.Host+":"+a.Port, auth, a.From, []string{recipient}, body)
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	var conn net.Conn
+	var err error
+	tlsConfig := &tls.Config{ServerName: a.Host, MinVersion: tls.VersionTLS12}
+	if a.Port == "465" {
+		d := tls.Dialer{NetDialer: &dialer, Config: tlsConfig}
+		conn, err = d.DialContext(ctx, "tcp", net.JoinHostPort(a.Host, a.Port))
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(a.Host, a.Port))
 	}
-	conn, err := tls.Dial("tcp", a.Host+":"+a.Port, &tls.Config{ServerName: a.Host, MinVersion: tls.VersionTLS12})
 	if err != nil {
 		return err
 	}
+	defer conn.Close()
+	deadline := time.Now().Add(20 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	client, err := smtp.NewClient(conn, a.Host)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
+	if a.Port != "465" {
+		if ok, _ := client.Extension("STARTTLS"); !ok {
+			return fmt.Errorf("SMTP server requires TLS")
+		}
+		if err = client.StartTLS(tlsConfig); err != nil {
+			return err
+		}
+	}
 	if err = client.Auth(auth); err != nil {
 		return err
 	}
@@ -117,7 +143,7 @@ func (a *EmailAuth) Verify(ctx context.Context, email, code string) (map[string]
 
 func (a *EmailAuth) PasswordLogin(ctx context.Context, email, password string) (map[string]string, error) {
 	email, err := normalizeEmail(email)
-	if err != nil || password == "" {
+	if err != nil || len(password) < 8 || len(password) > 72 {
 		return nil, fmt.Errorf("invalid_credentials")
 	}
 	user, passwordHash, err := a.Repo.GetUserPassword(ctx, email)
@@ -129,7 +155,7 @@ func (a *EmailAuth) PasswordLogin(ctx context.Context, email, password string) (
 		return nil, fmt.Errorf("token_generation_failed")
 	}
 	token := hex.EncodeToString(tokenBytes[:])
-	if err = a.Repo.CreateUserSession(ctx, user.ID, token, time.Now().UTC().Add(30*24*time.Hour)); err != nil {
+	if err = a.Repo.CreateUserSession(ctx, user.ID, token, time.Now().UTC().Add(30*24*time.Hour), passwordHash); err != nil {
 		return nil, err
 	}
 	return loginResult(token, user), nil
@@ -146,11 +172,11 @@ func (a *EmailAuth) SetPassword(ctx context.Context, userID int64, currentPasswo
 	if len(passwordHash) > 0 && bcrypt.CompareHashAndPassword(passwordHash, []byte(currentPassword)) != nil {
 		return fmt.Errorf("invalid_current_password")
 	}
-	passwordHash, err = bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	newHash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
-	return a.Repo.SetPasswordHash(ctx, userID, passwordHash)
+	return a.Repo.SetPasswordHash(ctx, userID, newHash, passwordHash)
 }
 
 func loginResult(token string, user *database.User) map[string]string {

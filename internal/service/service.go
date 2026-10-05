@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"mirror/server/internal/coze"
@@ -22,13 +23,16 @@ type Service struct {
 	coze         coze.Client
 	store        storage.Store
 	resultPrefix string
+	Limits       database.ConsultationLimits
+	start        sync.Once
+	workers      sync.WaitGroup
 }
 
 func New(repo *database.Store, workflows map[string]string, c coze.Client, s storage.Store, resultPrefix string) *Service {
-	return &Service{repo: repo, workflows: workflows, coze: c, store: s, resultPrefix: strings.Trim(resultPrefix, "/")}
+	return &Service{repo: repo, workflows: workflows, coze: c, store: s, resultPrefix: strings.Trim(resultPrefix, "/"), Limits: database.ConsultationLimits{PerUserDaily: 10, GlobalDaily: 100, PerUserActive: 1, QueueSize: 50, Concurrency: 2}}
 }
 func id() string { b := make([]byte, 12); _, _ = rand.Read(b); return hex.EncodeToString(b) }
-func (s *Service) Create(ctx context.Context, userID int64, module, photoURL, garmentURL, presentation, preferences string, includeBeauty, consent bool) (*domain.Consultation, error) {
+func (s *Service) Create(ctx context.Context, userID int64, module, photoURL, garmentURL, presentation, preferences string, includeBeauty, consent bool, requestIDs ...string) (*domain.Consultation, error) {
 	if !consent {
 		return nil, fmt.Errorf("consent_required")
 	}
@@ -36,29 +40,53 @@ func (s *Service) Create(ctx context.Context, userID int64, module, photoURL, ga
 	if !ok || strings.TrimSpace(workflow) == "" {
 		return nil, fmt.Errorf("workflow_not_configured")
 	}
-	if photoURL == "" || !strings.HasPrefix(photoURL, "https://") {
+	var err error
+	photoURL, err = s.ownedUpload(userID, photoURL, "uploads")
+	if err != nil {
 		return nil, fmt.Errorf("invalid_photo")
 	}
 	if module == "tryon" {
-		if garmentURL == "" || !strings.HasPrefix(garmentURL, "https://") {
+		garmentURL, err = s.ownedUpload(userID, garmentURL, "uploads")
+		if err != nil {
 			return nil, fmt.Errorf("invalid_garment")
 		}
 	} else {
 		garmentURL = ""
+	}
+	requestKey := ""
+	if len(requestIDs) > 0 {
+		requestKey = requestIDs[0]
+	}
+	if len(requestKey) > 64 {
+		return nil, fmt.Errorf("invalid_request_id")
+	}
+	for _, r := range requestKey {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return nil, fmt.Errorf("invalid_request_id")
+		}
+	}
+	if len(preferences) > 8000 {
+		return nil, fmt.Errorf("invalid_preferences")
 	}
 	if !map[string]bool{"男": true, "女": true, "中性": true, "不限定": true}[presentation] {
 		return nil, fmt.Errorf("invalid_presentation")
 	}
 	now := time.Now().UTC()
 	item := &domain.Consultation{ID: id(), UserID: userID, Module: module, PhotoURL: photoURL, GarmentURL: garmentURL, Presentation: presentation, Preferences: preferences, IncludeBeauty: module == "hair" && includeBeauty, Status: domain.StatusQueued, CreatedAt: now, UpdatedAt: now}
-	if err := s.repo.InsertConsultation(ctx, item); err != nil {
-		return nil, fmt.Errorf("persist_consultation: %w", err)
+	fingerprint := database.Hash(fmt.Sprintf("%q|%q|%q|%q|%q|%t", module, photoURL, garmentURL, presentation, preferences, item.IncludeBeauty))
+	reserved, err := s.repo.ReserveConsultation(ctx, item, requestKey, fingerprint, s.Limits)
+	if err != nil {
+		return nil, err
 	}
-	go s.run(item.ID)
-	return item, nil
+	return s.present(ctx, reserved)
+
 }
 func (s *Service) Get(ctx context.Context, userID int64, id string) (*domain.Consultation, bool) {
 	v, err := s.repo.GetConsultation(ctx, userID, id)
+	if err != nil {
+		return nil, false
+	}
+	v, err = s.present(ctx, v)
 	return v, err == nil
 }
 func (s *Service) List(ctx context.Context, userID int64, page, pageSize int, module string) ([]*domain.Consultation, int64, []string, error) {
@@ -70,36 +98,156 @@ func (s *Service) List(ctx context.Context, userID int64, page, pageSize int, mo
 	if err != nil {
 		return nil, 0, nil, err
 	}
+	for i, item := range items {
+		items[i], err = s.present(ctx, item)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+	}
 	return items, total, completedModules, nil
 }
-func (s *Service) ResumePending(ctx context.Context) error {
-	items, err := s.repo.Pending(ctx)
-	if err != nil {
-		return err
-	}
-	for _, item := range items {
-		go s.run(item.ID)
-	}
-	return nil
+
+// Start owns a bounded worker pool. SQL claims enforce the same concurrency cap
+// across replicas; running rows are never blindly replayed after a restart.
+func (s *Service) Start(ctx context.Context) {
+	s.start.Do(func() {
+		for i := 0; i < s.Limits.Concurrency; i++ {
+			s.workers.Add(1)
+			go func() { defer s.workers.Done(); s.worker(ctx) }()
+		}
+		s.workers.Add(1)
+		go func() {
+			defer s.workers.Done()
+			timer := time.NewTicker(time.Minute)
+			defer timer.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+					if err := s.repo.CleanupExpired(ctx); err != nil {
+						log.Printf("cleanup expired records: %v", err)
+					}
+				}
+			}
+		}()
+	})
 }
-func (s *Service) run(id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Minute)
+func (s *Service) Wait() { s.workers.Wait() }
+func (s *Service) worker(ctx context.Context) {
+	timer := time.NewTicker(2 * time.Second)
+	defer timer.Stop()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		item, err := s.repo.ClaimConsultation(ctx, s.Limits.Concurrency)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("claim consultation: %v", err)
+			}
+		} else if item != nil {
+			s.run(ctx, item)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+	}
+}
+func (s *Service) ownedUpload(userID int64, raw, root string) (string, error) {
+	signer, ok := s.store.(storage.PrivateStore)
+	if !ok {
+		return "", fmt.Errorf("private_storage_required")
+	}
+	key, err := signer.Key(raw)
+	if err != nil || !strings.HasPrefix(key, fmt.Sprintf("%s/%d/", root, userID)) {
+		return "", fmt.Errorf("invalid_asset_owner")
+	}
+	return signer.Canonical(key), nil
+}
+func (s *Service) present(ctx context.Context, v *domain.Consultation) (*domain.Consultation, error) {
+	signer, ok := s.store.(storage.PrivateStore)
+	if !ok {
+		return v, nil
+	}
+	result := *v
+	for _, value := range []*string{&result.PhotoURL, &result.GarmentURL} {
+		if *value == "" {
+			continue
+		}
+		source, err := s.ownedUpload(v.UserID, *value, "uploads")
+		if err != nil {
+			*value = ""
+			result.Status = domain.StatusFailed
+			result.ErrorCode = "invalid_asset_owner"
+			continue
+		}
+		signed, err := signer.Sign(ctx, source, 20*time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		*value = signed
+	}
+	if result.ResultImageURL != "" {
+		key, err := signer.Key(result.ResultImageURL)
+		parts := strings.Split(key, "/")
+		if err != nil || len(parts) != 5 || parts[0] != "result" || parts[3] != v.ID {
+			result.ResultImageURL = ""
+			result.Status = domain.StatusFailed
+			result.ErrorCode = "invalid_asset_owner"
+		} else {
+			signed, err := signer.Sign(ctx, result.ResultImageURL, 20*time.Minute)
+			if err != nil {
+				return nil, err
+			}
+			result.ResultImageURL = signed
+		}
+	}
+	result.ErrorDetail = "" // Provider diagnostics stay server-side.
+	return &result, nil
+}
+func (s *Service) run(parent context.Context, item *domain.Consultation) {
+	ctx, cancel := context.WithTimeout(parent, 9*time.Minute)
 	defer cancel()
-	item, err := s.repo.GetByID(ctx, id)
-	if err != nil {
-		return
+	inputs := *item
+	if signer, ok := s.store.(storage.PrivateStore); ok {
+		for _, value := range []*string{&inputs.PhotoURL, &inputs.GarmentURL} {
+			if *value != "" {
+				source, err := s.ownedUpload(item.UserID, *value, "uploads")
+				if err != nil {
+					item.Status = domain.StatusFailed
+					item.ErrorCode = "invalid_asset_owner"
+					s.save(item)
+					return
+				}
+				signed, err := signer.Sign(ctx, source, 15*time.Minute)
+				if err != nil {
+					item.Status = domain.StatusFailed
+					item.ErrorCode = "asset_unavailable"
+					s.save(item)
+					return
+				}
+				*value = signed
+			}
+		}
 	}
-	item.Status = domain.StatusRunning
-	item.UpdatedAt = time.Now().UTC()
-	if err = s.repo.UpdateConsultation(ctx, item); err != nil {
-		log.Printf("start consultation %s: %v", id, err)
-		return
-	}
-	params := workflowParameters(item)
+	params := workflowParameters(&inputs)
 	r, err := s.coze.Run(ctx, s.workflows[item.Module], params)
 	if err != nil {
 		item.Status = domain.StatusFailed
-		item.ErrorCode = err.Error()
+		if parent.Err() != nil {
+			item.ErrorCode = "execution_interrupted"
+		} else if ctx.Err() != nil {
+			item.ErrorCode = "execution_timeout"
+		} else {
+			item.ErrorCode = "workflow_failed"
+		}
+		if _, ok := err.(*coze.RunError); ok {
+			item.ErrorCode = err.Error()
+		}
 		if runErr, ok := err.(*coze.RunError); ok {
 			item.ErrorDetail = runErr.Detail
 		}
@@ -126,7 +274,9 @@ func (s *Service) run(id string) {
 }
 func (s *Service) save(v *domain.Consultation) {
 	v.UpdatedAt = time.Now().UTC()
-	if err := s.repo.UpdateConsultation(context.Background(), v); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.repo.UpdateConsultation(ctx, v); err != nil {
 		log.Printf("persist consultation %s: %v", v.ID, err)
 	}
 }

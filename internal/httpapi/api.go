@@ -1,34 +1,41 @@
 package httpapi
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"mirror/server/internal/database"
+	"mirror/server/internal/images"
 	"mirror/server/internal/service"
 	"mirror/server/internal/storage"
 )
 
 type API struct {
-	Service      *service.Service
-	Store        storage.Store
-	AvatarPrefix string
-	UploadPrefix string
-	MaxUpload    int64
-	LocalDir     string
-	Origins      map[string]bool
-	EmailAuth    *EmailAuth
+	Service        *service.Service
+	Store          storage.Store
+	AvatarPrefix   string
+	UploadPrefix   string
+	MaxUpload      int64
+	LocalDir       string
+	Origins        map[string]bool
+	EmailAuth      *EmailAuth
+	TrustedProxies []netip.Prefix
 }
 
 func (a *API) Handler() http.Handler {
 	m := http.NewServeMux()
-	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { write(w, 200, map[string]any{"ok": true}) })
+	m.HandleFunc("GET /healthz", a.health)
 	m.HandleFunc("POST /v1/assets", a.upload)
 	m.HandleFunc("POST /v1/consultations", a.create)
 	m.HandleFunc("POST /v1/auth/email/code", a.sendEmailCode)
@@ -40,7 +47,7 @@ func (a *API) Handler() http.Handler {
 	m.HandleFunc("GET /v1/consultations", a.list)
 	m.HandleFunc("GET /v1/consultations/{id}", a.get)
 	if a.LocalDir != "" {
-		m.Handle("GET /assets/", http.StripPrefix("/assets/", http.FileServer(http.Dir(a.LocalDir))))
+		m.HandleFunc("GET /assets/{key...}", a.localAsset)
 	}
 	return a.cors(m)
 }
@@ -52,6 +59,10 @@ func (a *API) getProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := a.EmailAuth.Repo.GetUser(r.Context(), userID)
 	if err != nil {
+		problem(w, 500, "storage_error")
+		return
+	}
+	if err = a.signProfile(r.Context(), user); err != nil {
 		problem(w, 500, "storage_error")
 		return
 	}
@@ -76,8 +87,25 @@ func (a *API) updateProfile(w http.ResponseWriter, r *http.Request) {
 		problem(w, 422, "invalid_profile")
 		return
 	}
+	if x.Avatar != "" {
+		signer, ok := a.Store.(storage.PrivateStore)
+		if !ok {
+			problem(w, 500, "storage_error")
+			return
+		}
+		key, err := signer.Key(x.Avatar)
+		if err != nil || !strings.HasPrefix(key, fmt.Sprintf("avatar/%d/", userID)) {
+			problem(w, 422, "invalid_avatar")
+			return
+		}
+		x.Avatar = signer.Canonical(key)
+	}
 	user, err := a.EmailAuth.Repo.UpdateUser(r.Context(), userID, x.Nickname, x.Avatar)
 	if err != nil {
+		problem(w, 500, "storage_error")
+		return
+	}
+	if err = a.signProfile(r.Context(), user); err != nil {
 		problem(w, 500, "storage_error")
 		return
 	}
@@ -95,8 +123,8 @@ func (a *API) sendEmailCode(w http.ResponseWriter, r *http.Request) {
 		problem(w, 503, "email_auth_not_configured")
 		return
 	}
-	if err := a.EmailAuth.Send(r.Context(), x.Email, clientIP(r)); err != nil {
-		problem(w, 422, err.Error())
+	if err := a.EmailAuth.Send(r.Context(), x.Email, a.clientIP(r)); err != nil {
+		authProblem(w, err)
 		return
 	}
 	write(w, 202, map[string]bool{"sent": true})
@@ -111,11 +139,28 @@ func (a *API) emailLogin(w http.ResponseWriter, r *http.Request) {
 		problem(w, 503, "email_auth_not_configured")
 		return
 	}
-	result, err := a.EmailAuth.Verify(r.Context(), x.Email, x.Code)
-	if err != nil {
-		problem(w, 422, err.Error())
+	if !a.limitLogin(w, r, x.Email) {
 		return
 	}
+	result, err := a.EmailAuth.Verify(r.Context(), x.Email, x.Code)
+	if err != nil {
+		authProblem(w, err)
+		return
+	}
+	if result["avatar"] != "" {
+		id, ok := a.EmailAuth.Repo.Authenticate(r.Context(), result["token"])
+		if !ok {
+			problem(w, 500, "storage_error")
+			return
+		}
+		profile := &database.User{ID: id, AvatarURL: result["avatar"]}
+		if err := a.signProfile(r.Context(), profile); err != nil {
+			problem(w, 500, "storage_error")
+			return
+		}
+		result["avatar"] = profile.AvatarURL
+	}
+
 	write(w, 200, result)
 }
 func (a *API) passwordLogin(w http.ResponseWriter, r *http.Request) {
@@ -131,11 +176,28 @@ func (a *API) passwordLogin(w http.ResponseWriter, r *http.Request) {
 		problem(w, 503, "email_auth_not_configured")
 		return
 	}
-	result, err := a.EmailAuth.PasswordLogin(r.Context(), x.Email, x.Password)
-	if err != nil {
-		problem(w, 422, err.Error())
+	if !a.limitLogin(w, r, x.Email) {
 		return
 	}
+	result, err := a.EmailAuth.PasswordLogin(r.Context(), x.Email, x.Password)
+	if err != nil {
+		authProblem(w, err)
+		return
+	}
+	if result["avatar"] != "" {
+		id, ok := a.EmailAuth.Repo.Authenticate(r.Context(), result["token"])
+		if !ok {
+			problem(w, 500, "storage_error")
+			return
+		}
+		profile := &database.User{ID: id, AvatarURL: result["avatar"]}
+		if err := a.signProfile(r.Context(), profile); err != nil {
+			problem(w, 500, "storage_error")
+			return
+		}
+		result["avatar"] = profile.AvatarURL
+	}
+
 	write(w, 200, result)
 }
 func (a *API) updatePassword(w http.ResponseWriter, r *http.Request) {
@@ -152,8 +214,12 @@ func (a *API) updatePassword(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "invalid_json")
 		return
 	}
+	if err := a.EmailAuth.Repo.TakeLimits(r.Context(), database.Limit{Key: fmt.Sprintf("password-change:%d", userID), Max: 10, Window: 15 * time.Minute}); err != nil {
+		authProblem(w, err)
+		return
+	}
 	if err := a.EmailAuth.SetPassword(r.Context(), userID, x.CurrentPassword, x.NewPassword); err != nil {
-		problem(w, 422, err.Error())
+		authProblem(w, err)
 		return
 	}
 	write(w, 200, map[string]bool{"updated": true})
@@ -164,27 +230,34 @@ func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 		problem(w, 401, "login_required")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, a.MaxUpload+1<<20)
+	if err := a.EmailAuth.Repo.TakeLimits(r.Context(), database.Limit{Key: fmt.Sprintf("upload:%d", userID), Max: 30, Window: time.Hour}, database.Limit{Key: "upload:global", Max: 300, Window: time.Hour}); err != nil {
+		authProblem(w, err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, a.MaxUpload+(1<<20))
 	if err := r.ParseMultipartForm(a.MaxUpload); err != nil {
 		problem(w, 400, "invalid_upload")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	f, h, err := r.FormFile("file")
 	if err != nil {
 		problem(w, 400, "photo_required")
 		return
 	}
 	defer f.Close()
-	head := make([]byte, 512)
-	n, err := io.ReadFull(f, head)
-	if err != nil && err != io.ErrUnexpectedEOF {
-		problem(w, 400, "invalid_photo")
+	if h.Size > a.MaxUpload {
+		problem(w, 413, "photo_too_large")
 		return
 	}
-	ct := http.DetectContentType(head[:n])
-	ext := map[string]string{"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[ct]
-	if ext == "" {
-		problem(w, 415, "unsupported_photo_type")
+	data, err := io.ReadAll(io.LimitReader(f, a.MaxUpload+1))
+	if err != nil || int64(len(data)) > a.MaxUpload {
+		problem(w, 413, "photo_too_large")
+		return
+	}
+	ct, ext, err := images.Validate(data)
+	if err != nil {
+		problem(w, 415, err.Error())
 		return
 	}
 	kind := strings.TrimSpace(r.FormValue("kind"))
@@ -195,9 +268,19 @@ func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 		problem(w, 422, "invalid_asset_kind")
 		return
 	}
-	reader := io.MultiReader(strings.NewReader(string(head[:n])), f)
+	reader := bytes.NewReader(data)
 	key := fmt.Sprintf("%s/%d/%s/%d-%s.%s", prefix, userID, time.Now().Format("2006/01"), time.Now().UnixNano(), safe(h.Filename), ext)
-	u, err := a.Store.Put(r.Context(), key, reader, h.Size, ct, "private, max-age=0")
+	u, err := a.Store.Put(r.Context(), key, reader, int64(len(data)), ct, "private, max-age=0")
+	if err != nil {
+		problem(w, 500, "storage_error")
+		return
+	}
+	signer, ok := a.Store.(storage.PrivateStore)
+	if !ok {
+		problem(w, 500, "storage_error")
+		return
+	}
+	u, err = signer.Sign(r.Context(), u, 20*time.Minute)
 	if err != nil {
 		problem(w, 500, "storage_error")
 		return
@@ -234,14 +317,15 @@ func (a *API) create(w http.ResponseWriter, r *http.Request) {
 		Preferences    string `json:"preferences"`
 		IncludeBeauty  bool   `json:"include_beauty"`
 		AdultConfirmed bool   `json:"adult_confirmed"`
+		RequestID      string `json:"request_id"`
 	}
 	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&x) != nil {
 		problem(w, 400, "invalid_json")
 		return
 	}
-	v, err := a.Service.Create(r.Context(), userID, x.Module, x.PhotoURL, x.GarmentURL, x.Presentation, x.Preferences, x.IncludeBeauty, x.AdultConfirmed)
+	v, err := a.Service.Create(r.Context(), userID, x.Module, x.PhotoURL, x.GarmentURL, x.Presentation, x.Preferences, x.IncludeBeauty, x.AdultConfirmed, x.RequestID)
 	if err != nil {
-		problem(w, 422, err.Error())
+		authProblem(w, err)
 		return
 	}
 	write(w, 202, v)
@@ -305,12 +389,94 @@ func (a *API) userID(r *http.Request) (int64, bool) {
 	}
 	return a.EmailAuth.Authenticate(r.Context(), r.Header.Get("Authorization"))
 }
-func clientIP(r *http.Request) string {
-	host, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err == nil {
-		return host.Addr().String()
+func (a *API) clientIP(r *http.Request) string {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return "unknown"
 	}
-	return "unknown"
+	ip := peer.Addr().Unmap()
+	for _, p := range a.TrustedProxies {
+		if p.Contains(ip) {
+			forwarded, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-IP")))
+			if err == nil {
+				return forwarded.Unmap().String()
+			}
+			break
+		}
+	}
+	return ip.String()
+}
+func (a *API) limitLogin(w http.ResponseWriter, r *http.Request, email string) bool {
+	err := a.EmailAuth.Repo.TakeLimits(r.Context(), database.Limit{Key: "login:ip:" + a.clientIP(r), Max: 30, Window: time.Minute}, database.Limit{Key: "login:email:" + strings.ToLower(strings.TrimSpace(email)), Max: 10, Window: 15 * time.Minute}, database.Limit{Key: "login:global", Max: 200, Window: time.Minute})
+	if err != nil {
+		authProblem(w, err)
+		return false
+	}
+	return true
+}
+func authProblem(w http.ResponseWriter, err error) {
+	code := err.Error()
+	switch code {
+	case "rate_limited", "code_too_frequent", "consultation_quota_exceeded", "consultation_in_progress", "consultation_queue_full":
+		w.Header().Set("Retry-After", "60")
+		problem(w, 429, code)
+	case "invalid_email", "invalid_credentials", "invalid_or_expired_code", "invalid_password", "invalid_current_password", "consent_required", "workflow_not_configured", "invalid_photo", "invalid_garment", "invalid_presentation", "invalid_request_id", "invalid_preferences", "idempotency_conflict":
+		problem(w, 422, code)
+	case "email_send_failed", "email_auth_not_configured":
+		problem(w, 503, code)
+	default:
+		problem(w, 500, "storage_error")
+	}
+}
+func (a *API) signProfile(ctx context.Context, user *database.User) error {
+	if user.AvatarURL == "" {
+		return nil
+	}
+	signer, ok := a.Store.(storage.PrivateStore)
+	if !ok {
+		return fmt.Errorf("private_storage_required")
+	}
+	key, err := signer.Key(user.AvatarURL)
+	if err != nil || !strings.HasPrefix(key, fmt.Sprintf("avatar/%d/", user.ID)) {
+		user.AvatarURL = ""
+		return nil
+	}
+	signed, err := signer.Sign(ctx, user.AvatarURL, 20*time.Minute)
+	if err != nil {
+		return err
+	}
+	user.AvatarURL = signed
+	return nil
+}
+func (a *API) health(w http.ResponseWriter, r *http.Request) {
+	if a.EmailAuth == nil || a.EmailAuth.Repo == nil {
+		problem(w, 503, "not_ready")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := a.EmailAuth.Repo.DB.PingContext(ctx); err != nil {
+		problem(w, 503, "not_ready")
+		return
+	}
+	write(w, 200, map[string]bool{"ok": true})
+}
+func (a *API) localAsset(w http.ResponseWriter, r *http.Request) {
+	store, ok := a.Store.(storage.Local)
+	key := r.PathValue("key")
+	if !ok || !store.Verify(key, r.URL.Query()) {
+		problem(w, 403, "asset_forbidden")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	file := filepath.Join(store.Dir, filepath.FromSlash(path.Clean(key)))
+	info, err := os.Stat(file)
+	if err != nil || !info.Mode().IsRegular() {
+		problem(w, 404, "asset_not_found")
+		return
+	}
+	http.ServeFile(w, r, file)
 }
 func (a *API) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -330,6 +496,8 @@ func (a *API) cors(next http.Handler) http.Handler {
 }
 func write(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
