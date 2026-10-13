@@ -421,18 +421,22 @@ func (s *Store) ListConsultations(ctx context.Context, userID int64, page, pageS
 }
 
 func (s *Store) SucceededModules(ctx context.Context, userID int64) ([]string, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT DISTINCT module FROM consultations WHERE user_id=? AND status=?`, userID, domain.StatusSucceeded)
+	rows, err := s.DB.QueryContext(ctx, `SELECT module,analysis,result_image_url FROM consultations WHERE user_id=? AND status=?`, userID, domain.StatusSucceeded)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	modules := []string{}
+	seen := map[string]bool{}
 	for rows.Next() {
-		var module string
-		if err := rows.Scan(&module); err != nil {
+		var module, analysis, image string
+		if err := rows.Scan(&module, &analysis, &image); err != nil {
 			return nil, err
 		}
-		modules = append(modules, module)
+		if !seen[module] && domain.ResultFailure(analysis, image) == "" {
+			modules = append(modules, module)
+			seen[module] = true
+		}
 	}
 	return modules, rows.Err()
 }

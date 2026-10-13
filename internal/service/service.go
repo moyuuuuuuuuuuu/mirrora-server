@@ -172,6 +172,14 @@ func (s *Service) ownedUpload(userID int64, raw, root string) (string, error) {
 	return signer.Canonical(key), nil
 }
 func (s *Service) present(ctx context.Context, v *domain.Consultation) (*domain.Consultation, error) {
+	classified := *v
+	if classified.Status == domain.StatusSucceeded {
+		if code := domain.ResultFailure(classified.Analysis, classified.ResultImageURL); code != "" {
+			classified.Status = domain.StatusFailed
+			classified.ErrorCode = code
+		}
+	}
+	v = &classified
 	signer, ok := s.store.(storage.PrivateStore)
 	if !ok {
 		return v, nil
