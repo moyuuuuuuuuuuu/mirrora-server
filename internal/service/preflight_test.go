@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,7 +18,44 @@ import (
 
 type workflowTransport func(*http.Request) (*http.Response, error)
 
+func TestFixedIdentityRequiresConfirmedBaseAndFaceGuard(t *testing.T) {
+	s, item, _ := preflightFixture(t, "outfit", 1, 1)
+	s.FixedWorkflow = "fixed-fixture"
+	if err := s.preflight(t.Context(), item); err == nil || err.Error() != "person_base_required" {
+		t.Fatal("legacy bypass", err)
+	}
+	item.Studio = &domain.StudioContext{BaseID: "base"}
+	if err := s.preflight(t.Context(), item); err == nil || err.Error() != "face_protection_unavailable" {
+		t.Fatal("unprotected generation", err)
+	}
+}
+
 func (f workflowTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestFirstGenerationSignsOriginalAsIdentity(t *testing.T) {
+	s, item, _ := preflightFixture(t, "outfit", 1, 1)
+	s.IdentityModules = map[string]bool{"outfit": true}
+	s.coze.HTTP = &http.Client{Transport: workflowTransport(func(r *http.Request) (*http.Response, error) {
+		var request struct {
+			Parameters map[string]any `json:"parameters"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		photo, _ := request.Parameters["photo_url"].(string)
+		identity, _ := request.Parameters["identity_url"].(string)
+		store := s.store.(storage.PrivateStore)
+		photoKey, _ := store.Key(photo)
+		identityKey, _ := store.Key(identity)
+		if identityKey != photoKey || identityKey == "" || !strings.Contains(identity, "?") {
+			t.Fatal("first generation must sign the original for both roles")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"analysis":"ok","image":"https://images.test/result.png"}}`))}, nil
+	})}
+	if _, err := s.executeWorkflow(t.Context(), item); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func preflightFixture(t *testing.T, module string, personSize, garmentSize int64) (*Service, *domain.Consultation, *int) {
 	t.Helper()

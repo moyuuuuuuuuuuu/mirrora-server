@@ -57,3 +57,15 @@ MIRRORA_ENV_FILE=/absolute/path/production.env docker compose -f compose.local.y
 TEST_DATABASE_DSN='root:local-test-fixture@tcp(test-db:3306)/mirrora_fix_test?parseTime=true' go test -race ./...
 go vet ./...
 ```
+
+## 人物抠图与拍摄校正
+
+试衣、穿搭、配饰结果在抠图后增加脸部区域保护：固定使用原始照片（主动改妆后使用最近一次妆容版本）的脸部像素，经位置、旋转、等比缩放对齐后覆盖生成结果的面部核心区域，轮廓边缘渐变，保留面部以外的新衣服和配饰。眼鼻嘴必须完全落在保护区；检测不清、多人、角度变化过大或处理失败会拦截结果，不回退到未经保护的生成图。该模式支持耳饰、项链、包袋、腕表，不支持覆盖脸部的眼镜/口罩编辑。详情见 [工作流说明](docs/coze-workflows.md)。升级须同时重建 API 与 cutout 镜像；不需要新增环境变量或迁移数据库。
+
+Compose 新增内部 `cutout` CPU 服务，不暴露宿主机端口。API 的 `CUTOUT_URL=http://cutout:7000/remove` 由 Compose 注入；首次构建下载模型，运行时照片只在 API、内部抠图服务和既有 BOS 之间传递。单独运行 Go 时必须提供此地址才能上传 `kind=person`。
+
+`POST /v1/assets` 的 `kind=person` 在保存前移除背景并裁去透明留白，返回私有透明 PNG；可选 `rotation`（±12°）、`perspective`（±0.2）、`auto_correct`（默认 true）。先按 EXIF 校正方向；自动水平纠偏要求画面两侧多条长竖线一致，不根据人体姿势猜测。俯仰透视为人工微调，不承诺从单张照片恢复真实三维比例。生成结果同样处理后再写入 `result/`。处理失败显式失败，不把原图冒充已抠图结果。
+
+新上传分别保存原文件、模型底图、透明展示图和蒙版，均为私有素材。工作台须先确认底图，重新校正会从服务端原图创建新候选；历史可恢复底图与完整造型快照。此次 API 新增 `person_bases` 表及 `consultations.studio_json` 列，升级前后端须配套；详见 [底图与造型协议](docs/person-base-and-look-state.md)。已有旧记录不会自动补造原图或快照。前端内置穿搭方案使用 outfit，上传服装使用 tryon；这两种都保留当前版本的编辑关系。
+
+抠图采用 U2Net 人物区域约束与 ISNet 精细边缘分割，CPU 串行处理并进行 alpha matting。Compose 为此服务设置 2 CPU、4 GiB 内存上限；首次构建模型下载约 355 MB，启动需完成模型与运行库初始化。模型来源和许可参见 https://github.com/danielgatis/rembg 。

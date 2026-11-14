@@ -21,6 +21,7 @@ type Config struct {
 	SMTPHost, SMTPPort, SMTPUsername, SMTPPassword      string
 	SMTPFrom                                            string
 	WorkflowIDs                                         map[string]string
+	IdentityModules                                     map[string]bool
 	AllowedOrigins                                      []string
 	MaxUploadBytes                                      int64
 	ConsultationLimits                                  database.ConsultationLimits
@@ -44,7 +45,25 @@ func Load() (Config, error) {
 		BOSAvatarPrefix: env("BOS_AVATAR_PREFIX", "avatar"), BOSUploadPrefix: env("BOS_UPLOAD_PREFIX", "uploads"), BOSResultPrefix: env("BOS_RESULT_PREFIX", "result"),
 		CozeToken: os.Getenv("COZE_API_TOKEN"), AllowedOrigins: split(env("ALLOWED_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173")), MaxUploadBytes: maxMB << 20,
 		SMTPHost: os.Getenv("SMTP_HOST"), SMTPPort: env("SMTP_PORT", "587"), SMTPUsername: os.Getenv("SMTP_USERNAME"), SMTPPassword: os.Getenv("SMTP_PASSWORD"), SMTPFrom: os.Getenv("SMTP_FROM"),
-		WorkflowIDs: map[string]string{"hair": os.Getenv("COZE_HAIRSTYLE_WORKFLOW_ID"), "skin": os.Getenv("COZE_SKIN_WORKFLOW_ID"), "outfit": os.Getenv("COZE_OUTFIT_WORKFLOW_ID"), "makeup": os.Getenv("COZE_MAKEUP_WORKFLOW_ID"), "tryon": os.Getenv("COZE_TRYON_WORKFLOW_ID")},
+		WorkflowIDs: map[string]string{"hair": os.Getenv("COZE_HAIRSTYLE_WORKFLOW_ID"), "skin": os.Getenv("COZE_SKIN_WORKFLOW_ID"), "outfit": os.Getenv("COZE_OUTFIT_WORKFLOW_ID"), "makeup": os.Getenv("COZE_MAKEUP_WORKFLOW_ID"), "tryon": os.Getenv("COZE_TRYON_WORKFLOW_ID"), "accessories": os.Getenv("COZE_ACCESSORIES_WORKFLOW_ID")},
+	}
+	// The studio editor is opt-in; legacy advisor deployments keep their IDs.
+	if editor := strings.TrimSpace(os.Getenv("COZE_STUDIO_EDITOR_WORKFLOW_ID")); editor != "" {
+		for _, module := range []string{"hair", "makeup", "outfit", "accessories"} {
+			c.WorkflowIDs[module] = editor
+		}
+	}
+	c.IdentityModules = map[string]bool{}
+	c.WorkflowIDs["pose"] = strings.TrimSpace(os.Getenv("COZE_POSE_WORKFLOW_ID"))
+	if editor := strings.TrimSpace(os.Getenv("COZE_IDENTITY_EDITOR_WORKFLOW_ID")); editor != "" {
+		for _, module := range []string{"hair", "makeup", "outfit", "accessories"} {
+			c.WorkflowIDs[module] = editor
+			c.IdentityModules[module] = true
+		}
+	}
+	if tryon := strings.TrimSpace(os.Getenv("COZE_IDENTITY_TRYON_WORKFLOW_ID")); tryon != "" {
+		c.WorkflowIDs["tryon"] = tryon
+		c.IdentityModules["tryon"] = true
 	}
 	if c.StorageDriver != "local" && c.StorageDriver != "bos" {
 		return Config{}, fmt.Errorf("STORAGE_DRIVER must be local or bos")

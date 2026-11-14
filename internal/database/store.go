@@ -6,11 +6,12 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 
 	"mirror/server/internal/domain"
 )
@@ -90,6 +91,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			CONSTRAINT fk_sessions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
 			INDEX idx_sessions_user (user_id), INDEX idx_sessions_expires (expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS person_bases(id CHAR(24) PRIMARY KEY,user_id BIGINT NOT NULL,data MEDIUMTEXT NOT NULL,confirmed BOOLEAN NOT NULL DEFAULT FALSE,created_at DATETIME(6) NOT NULL,INDEX idx_person_base_user(user_id),CONSTRAINT fk_person_base_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS consultations (
 			id CHAR(24) NOT NULL PRIMARY KEY,
 			user_id BIGINT NOT NULL,
@@ -153,6 +155,8 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 
 	for _, column := range []struct{ name, definition string }{
+		{"studio_json", "MEDIUMTEXT NULL"},
+		{"parent_consultation_id", "VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''"},
 		{"request_key", "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL"},
 		{"request_hash", "BINARY(32) NULL"},
 	} {
@@ -366,17 +370,20 @@ func (s *Store) Authenticate(ctx context.Context, token string) (int64, bool) {
 }
 
 func (s *Store) InsertConsultation(ctx context.Context, v *domain.Consultation) error {
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO consultations(id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,workflow_trace,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.ID, v.UserID, v.Module, v.PhotoURL, v.GarmentURL, v.Presentation, v.Preferences, v.IncludeBeauty, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.CreatedAt, v.UpdatedAt)
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO consultations(studio_json,parent_consultation_id,id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,workflow_trace,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.StudioJSON, v.ParentConsultationID, v.ID, v.UserID, v.Module, v.PhotoURL, v.GarmentURL, v.Presentation, v.Preferences, v.IncludeBeauty, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.CreatedAt, v.UpdatedAt)
 	return err
 }
 
 func scanConsultation(row interface{ Scan(...any) error }) (*domain.Consultation, error) {
 	v := new(domain.Consultation)
-	err := row.Scan(&v.ID, &v.UserID, &v.Module, &v.PhotoURL, &v.GarmentURL, &v.Presentation, &v.Preferences, &v.IncludeBeauty, &v.Status, &v.Analysis, &v.ResultImageURL, &v.ErrorCode, &v.ErrorDetail, &v.WorkflowTrace, &v.CreatedAt, &v.UpdatedAt)
+	err := row.Scan(&v.StudioJSON, &v.ParentConsultationID, &v.ID, &v.UserID, &v.Module, &v.PhotoURL, &v.GarmentURL, &v.Presentation, &v.Preferences, &v.IncludeBeauty, &v.Status, &v.Analysis, &v.ResultImageURL, &v.ErrorCode, &v.ErrorDetail, &v.WorkflowTrace, &v.CreatedAt, &v.UpdatedAt)
+	if err == nil && v.StudioJSON != "" {
+		err = json.Unmarshal([]byte(v.StudioJSON), &v.Studio)
+	}
 	return v, err
 }
 
-const consultationColumns = `id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,workflow_trace,created_at,updated_at`
+const consultationColumns = `COALESCE(studio_json,''),parent_consultation_id,id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,workflow_trace,created_at,updated_at`
 
 func (s *Store) GetConsultation(ctx context.Context, userID int64, id string) (*domain.Consultation, error) {
 	v, err := scanConsultation(s.DB.QueryRowContext(ctx, `SELECT `+consultationColumns+` FROM consultations WHERE id=? AND user_id=?`, id, userID))
@@ -457,6 +464,18 @@ func (s *Store) Pending(ctx context.Context) ([]*domain.Consultation, error) {
 	return out, rows.Err()
 }
 func (s *Store) UpdateConsultation(ctx context.Context, v *domain.Consultation) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE consultations SET status=?,analysis=?,result_image_url=?,error_code=?,error_detail=?,workflow_trace=?,updated_at=? WHERE id=? AND status='running'`, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.UpdatedAt, v.ID)
-	return err
+	// Claiming another queued job can deadlock with a terminal status update.
+	// Retry only this idempotent SQL write, never the paid provider call.
+	for attempt := 0; ; attempt++ {
+		_, err := s.DB.ExecContext(ctx, `UPDATE consultations SET status=?,analysis=?,result_image_url=?,error_code=?,error_detail=?,workflow_trace=?,updated_at=? WHERE id=? AND status='running'`, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.UpdatedAt, v.ID)
+		var dbErr *mysql.MySQLError
+		if attempt >= 2 || !errors.As(err, &dbErr) || dbErr.Number != 1213 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 20 * time.Millisecond):
+		}
+	}
 }

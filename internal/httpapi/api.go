@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/netip"
 	"os"
@@ -17,12 +18,14 @@ import (
 
 	"mirror/server/internal/coze"
 	"mirror/server/internal/database"
+	"mirror/server/internal/domain"
 	"mirror/server/internal/images"
 	"mirror/server/internal/service"
 	"mirror/server/internal/storage"
 )
 
 type API struct {
+	PersonCutout   images.Processor
 	Service        *service.Service
 	Store          storage.Store
 	AvatarPrefix   string
@@ -38,6 +41,9 @@ func (a *API) Handler() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", a.health)
 	m.HandleFunc("POST /v1/assets", a.upload)
+	m.HandleFunc("GET /v1/person-bases/{id}", a.personBase)
+	m.HandleFunc("POST /v1/person-bases/{id}/confirm", a.personBase)
+	m.HandleFunc("POST /v1/person-bases/{id}/prepare", a.preparePersonBase)
 	m.HandleFunc("POST /v1/consultations", a.create)
 	m.HandleFunc("POST /v1/auth/email/code", a.sendEmailCode)
 	m.HandleFunc("POST /v1/auth/email/login", a.emailLogin)
@@ -47,6 +53,7 @@ func (a *API) Handler() http.Handler {
 	m.HandleFunc("PUT /v1/profile/password", a.updatePassword)
 	m.HandleFunc("GET /v1/consultations", a.list)
 	m.HandleFunc("GET /v1/consultations/{id}", a.get)
+	m.HandleFunc("GET /v1/consultations/{id}/comparison", a.comparison)
 	if a.LocalDir != "" {
 		m.HandleFunc("GET /assets/{key...}", a.localAsset)
 	}
@@ -248,7 +255,7 @@ func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	kind := strings.TrimSpace(r.FormValue("kind"))
-	if kind != "" && kind != "upload" && kind != "avatar" {
+	if kind != "" && kind != "upload" && kind != "avatar" && kind != "person" {
 		problem(w, 422, "invalid_asset_kind")
 		return
 	}
@@ -268,6 +275,35 @@ func (a *API) upload(w http.ResponseWriter, r *http.Request) {
 	ct, ext, err := images.Validate(data)
 	if err != nil {
 		problem(w, 415, err.Error())
+		return
+	}
+	if kind == "person" {
+		raw, rawType, rawExt := data, ct, ext
+		correction := images.Correction{Auto: r.FormValue("auto_correct") != "false"}
+		for name, target := range map[string]*float64{"rotation": &correction.Rotation, "perspective": &correction.Perspective} {
+			if raw := r.FormValue(name); raw != "" {
+				value, parseErr := strconv.ParseFloat(raw, 64)
+				if parseErr != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+					problem(w, 422, "invalid_photo_correction")
+					return
+				}
+				*target = value
+			}
+		}
+		if math.Abs(correction.Rotation) > 12 || math.Abs(correction.Perspective) > 0.2 {
+			problem(w, 422, "invalid_photo_correction")
+			return
+		}
+		if a.PersonCutout == nil {
+			problem(w, 503, "person_cutout_unavailable")
+			return
+		}
+		data, err = a.PersonCutout(images.WithCorrection(r.Context(), correction), data)
+		if err != nil {
+			problem(w, 503, err.Error())
+			return
+		}
+		a.savePersonBase(w, r, userID, raw, data, rawType, rawExt, correction)
 		return
 	}
 	prefix := strings.Trim(a.UploadPrefix, "/")
@@ -316,20 +352,22 @@ func (a *API) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var x struct {
-		Module         string `json:"module"`
-		PhotoURL       string `json:"photo_url"`
-		GarmentURL     string `json:"garment_url"`
-		Presentation   string `json:"presentation"`
-		Preferences    string `json:"preferences"`
-		IncludeBeauty  bool   `json:"include_beauty"`
-		AdultConfirmed bool   `json:"adult_confirmed"`
-		RequestID      string `json:"request_id"`
+		Studio               *domain.StudioContext `json:"studio"`
+		ParentConsultationID string                `json:"parent_consultation_id"`
+		Module               string                `json:"module"`
+		PhotoURL             string                `json:"photo_url"`
+		GarmentURL           string                `json:"garment_url"`
+		Presentation         string                `json:"presentation"`
+		Preferences          string                `json:"preferences"`
+		IncludeBeauty        bool                  `json:"include_beauty"`
+		AdultConfirmed       bool                  `json:"adult_confirmed"`
+		RequestID            string                `json:"request_id"`
 	}
 	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&x) != nil {
 		problem(w, 400, "invalid_json")
 		return
 	}
-	v, err := a.Service.Create(r.Context(), userID, x.Module, x.PhotoURL, x.GarmentURL, x.Presentation, x.Preferences, x.IncludeBeauty, x.AdultConfirmed, x.RequestID)
+	v, err := a.Service.Create(service.WithStudio(r.Context(), x.Studio), userID, x.Module, x.PhotoURL, x.GarmentURL, x.Presentation, x.Preferences, x.IncludeBeauty, x.AdultConfirmed, x.RequestID, x.ParentConsultationID)
 	if err != nil {
 		authProblem(w, err)
 		return
@@ -353,7 +391,7 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	module := strings.TrimSpace(r.URL.Query().Get("module"))
-	if module != "" && !map[string]bool{"hair": true, "skin": true, "outfit": true, "makeup": true, "tryon": true}[module] {
+	if module != "" && !map[string]bool{"pose": true, "hair": true, "skin": true, "outfit": true, "makeup": true, "tryon": true, "accessories": true}[module] {
 		problem(w, 400, "invalid_module")
 		return
 	}
@@ -425,12 +463,16 @@ func authProblem(w http.ResponseWriter, err error) {
 	switch code {
 	case "coze_photo_too_large", "coze_garment_too_large":
 		problem(w, 413, code)
-	case "asset_unavailable":
+	case "asset_unavailable", "face_protection_unavailable", "body_protection_unavailable", "body_protection_failed":
 		problem(w, 503, code)
+	case "face_not_clear", "face_pose_changed", "face_protection_failed":
+		problem(w, 422, code)
+	case "body_frame_incomplete", "body_limbs_occluded", "body_not_clear", "body_proportions_changed", "body_pose_changed", "person_base_unconfirmed", "person_base_required", "invalid_studio_state":
+		problem(w, 422, code)
 	case "rate_limited", "code_too_frequent", "consultation_quota_exceeded", "consultation_in_progress", "consultation_queue_full":
 		w.Header().Set("Retry-After", "60")
 		problem(w, 429, code)
-	case "invalid_email", "invalid_credentials", "invalid_or_expired_code", "invalid_password", "invalid_current_password", "consent_required", "workflow_not_configured", "invalid_photo", "invalid_garment", "invalid_presentation", "invalid_request_id", "invalid_preferences", "idempotency_conflict":
+	case "invalid_email", "invalid_credentials", "invalid_or_expired_code", "invalid_password", "invalid_current_password", "consent_required", "workflow_not_configured", "invalid_parent_consultation", "invalid_photo", "invalid_garment", "invalid_presentation", "invalid_request_id", "invalid_preferences", "idempotency_conflict":
 		problem(w, 422, code)
 	case "email_send_failed", "email_auth_not_configured":
 		problem(w, 503, code)

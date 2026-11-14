@@ -125,7 +125,7 @@ func (s *Store) ReserveConsultation(ctx context.Context, v *domain.Consultation,
 	if key != "" {
 		requestKey = key
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO consultations(id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,workflow_trace,created_at,updated_at,request_key,request_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.ID, v.UserID, v.Module, v.PhotoURL, v.GarmentURL, v.Presentation, v.Preferences, v.IncludeBeauty, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.CreatedAt, v.UpdatedAt, requestKey, fingerprint[:])
+	_, err = tx.ExecContext(ctx, `INSERT INTO consultations(studio_json,parent_consultation_id,id,user_id,module,photo_url,garment_url,presentation,preferences,include_beauty,status,analysis,result_image_url,error_code,error_detail,workflow_trace,created_at,updated_at,request_key,request_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.StudioJSON, v.ParentConsultationID, v.ID, v.UserID, v.Module, v.PhotoURL, v.GarmentURL, v.Presentation, v.Preferences, v.IncludeBeauty, v.Status, v.Analysis, v.ResultImageURL, v.ErrorCode, v.ErrorDetail, v.WorkflowTrace, v.CreatedAt, v.UpdatedAt, requestKey, fingerprint[:])
 	if err != nil {
 		return nil, err
 	}

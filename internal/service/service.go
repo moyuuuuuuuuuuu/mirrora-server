@@ -14,18 +14,26 @@ import (
 	"mirror/server/internal/coze"
 	"mirror/server/internal/database"
 	"mirror/server/internal/domain"
+	"mirror/server/internal/images"
 	"mirror/server/internal/storage"
 )
 
 type Service struct {
-	repo         *database.Store
-	workflows    map[string]string
-	coze         coze.Client
-	store        storage.Store
-	resultPrefix string
-	Limits       database.ConsultationLimits
-	start        sync.Once
-	workers      sync.WaitGroup
+	DiagnosticDir    string
+	DiagnosticUserID int64
+	FixedWorkflow    string
+	IdentityModules  map[string]bool
+	PersonCutout     images.Processor
+	FaceGuard        *images.FaceGuard
+	BodyGuard        *images.BodyGuard
+	repo             *database.Store
+	workflows        map[string]string
+	coze             coze.Client
+	store            storage.Store
+	resultPrefix     string
+	Limits           database.ConsultationLimits
+	start            sync.Once
+	workers          sync.WaitGroup
 }
 
 func New(repo *database.Store, workflows map[string]string, c coze.Client, s storage.Store, resultPrefix string) *Service {
@@ -41,14 +49,53 @@ func (s *Service) Create(ctx context.Context, userID int64, module, photoURL, ga
 		return nil, fmt.Errorf("workflow_not_configured")
 	}
 	var err error
+	studio, _ := ctx.Value(studioKey{}).(*domain.StudioContext)
+	parentID := ""
+	if len(requestIDs) > 1 {
+		parentID = requestIDs[1]
+	}
+	if parentID != "" {
+		parent, err := s.editParent(ctx, userID, parentID)
+		if err != nil {
+			return nil, err
+		}
+		photoURL = parent.PhotoURL
+		if studio == nil {
+			studio = parent.Studio
+		} else if parent.Studio == nil || studio.BaseID != parent.Studio.BaseID {
+			return nil, invalidInput("invalid_studio_state")
+		}
+	}
+	studio, baseURL, err := s.normalizeStudio(ctx, userID, studio)
+	if err != nil {
+		return nil, err
+	}
+	if module == "pose" && (studio == nil || parentID != "" || len(studio.Look.Slots) != 0) {
+		return nil, invalidInput("invalid_studio_state")
+	}
+	if studio != nil {
+		if parentID != "" && photoURL != baseURL {
+			return nil, invalidInput("invalid_studio_state")
+		}
+		photoURL = baseURL
+	}
 	photoURL, err = s.ownedUpload(userID, photoURL, "uploads")
 	if err != nil {
 		return nil, fmt.Errorf("invalid_photo")
+	}
+	if studio == nil && strings.Contains(photoURL, "/person/") {
+		return nil, invalidInput("person_base_required")
 	}
 	if module == "tryon" {
 		garmentURL, err = s.ownedUpload(userID, garmentURL, "uploads")
 		if err != nil {
 			return nil, fmt.Errorf("invalid_garment")
+		}
+		if studio != nil {
+			items := studio.Look.Slots["tryon"].Items
+			if len(items) != 1 || items[0].AssetURL != garmentURL {
+				return nil, invalidInput("invalid_studio_state")
+			}
 		}
 	} else {
 		garmentURL = ""
@@ -73,10 +120,22 @@ func (s *Service) Create(ctx context.Context, userID int64, module, photoURL, ga
 	}
 	now := time.Now().UTC()
 	item := &domain.Consultation{ID: id(), UserID: userID, Module: module, PhotoURL: photoURL, GarmentURL: garmentURL, Presentation: presentation, Preferences: preferences, IncludeBeauty: module == "hair" && includeBeauty, Status: domain.StatusQueued, CreatedAt: now, UpdatedAt: now}
+	item.ParentConsultationID = parentID
+	item.Studio = studio
+	if studio != nil {
+		data, _ := json.Marshal(studio)
+		item.StudioJSON = string(data)
+	}
 	if err := s.preflight(ctx, item); err != nil {
 		return nil, err
 	}
 	fingerprint := database.Hash(fmt.Sprintf("%q|%q|%q|%q|%q|%t", module, photoURL, garmentURL, presentation, preferences, item.IncludeBeauty))
+	if parentID != "" {
+		fingerprint = database.Hash(fmt.Sprintf("%x|%q", fingerprint, parentID))
+	}
+	if item.StudioJSON != "" {
+		fingerprint = database.Hash(fmt.Sprintf("%x|%s", fingerprint, item.StudioJSON))
+	}
 	reserved, err := s.repo.ReserveConsultation(ctx, item, requestKey, fingerprint, s.Limits)
 	if err != nil {
 		return nil, err
@@ -185,6 +244,14 @@ func (s *Service) present(ctx context.Context, v *domain.Consultation) (*domain.
 		return v, nil
 	}
 	result := *v
+	if result.Module == "pose" && result.Status == domain.StatusSucceeded {
+		result.CandidateBaseID = result.ID
+	}
+	signedStudio, studioErr := s.signStudio(ctx, v.Studio)
+	if studioErr != nil {
+		return nil, studioErr
+	}
+	result.Studio = signedStudio
 	for _, value := range []*string{&result.PhotoURL, &result.GarmentURL} {
 		if *value == "" {
 			continue
@@ -245,8 +312,16 @@ func (s *Service) run(parent context.Context, item *domain.Consultation) {
 		s.save(item)
 		return
 	}
-	image, err := persistResultImage(ctx, s.coze.HTTP, s.store, s.resultPrefix, item.ID, r.Image)
-	trace, _ := json.Marshal(map[string]string{"workflow_id": s.workflows[item.Module], "execute_id": r.ExecuteID, "debug_url": r.DebugURL})
+	image, err := persistResultImage(ctx, s.coze.HTTP, s.store, s.resultPrefix, item.ID, r.Image,
+		s.diagnosticStage(item, "raw", nil), s.diagnosticStage(item, "cutout", s.PersonCutout),
+		s.diagnosticStage(item, "face", s.faceProcessor(item)), s.diagnosticStage(item, "region", s.regionProcessor(item)), s.diagnosticStage(item, "body", s.bodyProcessor(item)))
+	if err == nil && item.Module == "pose" {
+		err = s.savePoseCandidate(ctx, item, image)
+		if err != nil {
+			err = invalidInput("person_preparation_failed")
+		}
+	}
+	trace, _ := json.Marshal(map[string]string{"workflow_id": s.workflowID(item), "execute_id": r.ExecuteID, "debug_url": r.DebugURL})
 	item.WorkflowTrace = string(trace)
 	if err != nil {
 		item.Status = domain.StatusFailed

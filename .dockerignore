@@ -1,6 +1,7 @@
 .git
 .env*
 *.env
+env.test
 !.env.example
 data
 mirror-api

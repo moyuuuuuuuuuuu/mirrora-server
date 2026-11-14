@@ -15,7 +15,7 @@ import (
 	"mirror/server/internal/storage"
 )
 
-func persistResultImage(ctx context.Context, client *http.Client, store storage.Store, prefix, id, image string) (string, error) {
+func persistResultImage(ctx context.Context, client *http.Client, store storage.Store, prefix, id, image string, processors ...images.Processor) (string, error) {
 	u, err := url.Parse(image)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || safehttp.Validate(u) != nil {
 		return "", fmt.Errorf("coze_image_invalid")
@@ -43,6 +43,19 @@ func persistResultImage(ctx context.Context, client *http.Client, store storage.
 	ct, ext, err := images.Validate(data)
 	if err != nil {
 		return "", fmt.Errorf("result_image_invalid")
+	}
+	for _, process := range processors {
+		if process == nil {
+			continue
+		}
+		data, err = process(ctx, data)
+		if err != nil {
+			return "", err
+		}
+		ct, ext, err = images.Validate(data)
+		if err != nil {
+			return "", fmt.Errorf("result_image_invalid")
+		}
 	}
 	key := fmt.Sprintf("%s/%s/%s/result.%s", strings.Trim(prefix, "/"), time.Now().UTC().Format("2006/01"), id, ext)
 	saved, err := store.Put(ctx, key, bytes.NewReader(data), int64(len(data)), ct, "private, max-age=0")

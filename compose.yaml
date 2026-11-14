@@ -1,6 +1,19 @@
 name: mirrora-server
 
 services:
+  cutout:
+    build: ./cutout
+    image: mirrora-cutout:local
+    restart: unless-stopped
+    mem_limit: 4g
+    cpus: 2
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7000/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
   mysql:
     image: mysql:8.4
     restart: unless-stopped
@@ -26,9 +39,12 @@ services:
     env_file: .env
     environment:
       HTTP_ADDR: :8080
+      CUTOUT_URL: http://cutout:7000/remove
       DATABASE_DSN: "${MYSQL_USER:-mirrora}:${MYSQL_PASSWORD}@tcp(mysql:3306)/${MYSQL_DATABASE:-mirrora}?parseTime=true&charset=utf8mb4&collation=utf8mb4_unicode_ci"
       TZ: Asia/Shanghai
     depends_on:
+      cutout:
+        condition: service_healthy
       mysql:
         condition: service_healthy
     ports:
