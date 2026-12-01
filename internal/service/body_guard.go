@@ -21,7 +21,14 @@ func (s *Service) bodyProcessor(item *domain.Consultation) images.Processor {
 		if s.BodyGuard == nil {
 			return nil, invalidInput("body_protection_unavailable")
 		}
-		source, err := storage.ReadPrivate(ctx, s.store, item.PhotoURL)
+		// Compare the original alpha asset with the alpha result. PhotoURL is
+		// the warm, opaque model-input copy; mixing those two representations
+		// makes even an unchanged person produce different pose measurements.
+		base, err := s.repo.GetPersonBase(ctx, item.UserID, item.Studio.BaseID)
+		if err != nil {
+			return nil, err
+		}
+		source, err := storage.ReadPrivate(ctx, s.store, base.DisplayURL)
 		if err != nil {
 			return nil, err
 		}

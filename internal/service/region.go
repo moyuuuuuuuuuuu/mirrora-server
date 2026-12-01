@@ -8,7 +8,7 @@ import (
 )
 
 func (s *Service) regionProcessor(item *domain.Consultation) images.Processor {
-	if item.Studio == nil || len(item.Studio.EditRegion) == 0 {
+	if item.Studio == nil || item.Studio.EditScope != "upper" {
 		return nil
 	}
 	return func(ctx context.Context, result []byte) ([]byte, error) {
@@ -37,9 +37,19 @@ func (s *Service) regionProcessor(item *domain.Consultation) images.Processor {
 		if s.FaceGuard == nil {
 			return nil, invalidInput("face_protection_unavailable")
 		}
-		garment, err := s.FaceGuard.GarmentUpper(ctx, source, result)
+		reference := source
+		if sourceURL != base.DisplayURL {
+			reference, err = storage.ReadPrivate(ctx, s.store, base.DisplayURL)
+			if err != nil {
+				return nil, err
+			}
+		}
+		garment, err := s.FaceGuard.GarmentUpperFromBase(ctx, source, reference, result)
 		if err != nil {
 			return nil, err
+		}
+		if len(item.Studio.EditRegion) == 0 {
+			return garment, nil
 		}
 		return images.RegionComposite(source, garment, item.Studio.EditRegion)
 	}

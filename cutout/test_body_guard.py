@@ -1,6 +1,8 @@
 import unittest
 import numpy as np
-from body_guard import compare,validate_landmarks
+from body_guard import compare,validate_landmarks,diagnostic_report,BodyGuard,BodyCheckFailure
+import io,json
+from PIL import Image
 from types import SimpleNamespace
 
 class BodyGeometryTest(unittest.TestCase):
@@ -17,6 +19,32 @@ class BodyGeometryTest(unittest.TestCase):
     def test_head_body_ratio_drift_rejected(self):
         q=self.p.copy();q[2,0]-=3;q[5,0]+=3
         with self.assertRaisesRegex(ValueError,'body_proportions_changed'):compare(self.p,q)
+    def test_unchanged_pixels_are_diagnostic_not_a_gate_bypass(self):
+        q=self.p.copy();q[26,1]+=50
+        image=np.full((750,350,4),255,np.uint8)
+        report=diagnostic_report(image,image,self.p,q)
+        json.dumps(report,allow_nan=False)
+        knee=next(v for v in report['joints'] if v['index']==26)
+        self.assertTrue(knee['source_patch_exact'])
+        self.assertEqual(knee['displacement_px'],50)
+        leg=next(v for v in report['segment_evidence'] if v['joints']==[26,28])
+        self.assertTrue(leg['pixels_exact'])
+        self.assertTrue(leg['estimator_drift_in_unchanged_segment'])
+        self.assertEqual(leg['evidence_class'],'unchanged_pixels')
+        changed=image.copy();changed[600,210]=0
+        altered=diagnostic_report(image,changed,self.p,q)
+        self.assertFalse(next(v for v in altered['segment_evidence'] if v['joints']==[26,28])['pixels_exact'])
+        self.assertEqual(next(v for v in altered['segment_evidence'] if v['joints']==[26,28])['evidence_class'],'changed_or_unaligned_pixels_unresolved')
+        buf=io.BytesIO();Image.fromarray(image).save(buf,format='PNG')
+        guard=BodyGuard.__new__(BodyGuard);poses=iter([self.p,q]);guard.locate=lambda _:next(poses)
+        with self.assertRaises(BodyCheckFailure) as caught:guard.check(buf.getvalue(),buf.getvalue())
+        self.assertEqual(str(caught.exception),'body_proportions_changed')
+        self.assertEqual(caught.exception.report['version'],1)
+    def test_different_canvas_never_claims_pixel_identity(self):
+        a=np.zeros((750,350,4),np.uint8);b=np.zeros((750,351,4),np.uint8)
+        report=diagnostic_report(a,b,self.p,self.p)
+        self.assertFalse(report['same_canvas'])
+        self.assertTrue(all(v['source_patch_exact'] is None for v in report['joints']))
     def test_subtle_hip_narrowing_rejected(self):
         q=self.p.copy();q[23,0]+=5;q[24,0]-=5
         with self.assertRaisesRegex(ValueError,'body_proportions_changed'):compare(self.p,q)

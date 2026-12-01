@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mirror/server/internal/domain"
 	"mirror/server/internal/images"
@@ -33,6 +34,12 @@ func (s *Service) diagnosticStage(item *domain.Consultation, stage string, next 
 			output, err = next(ctx, data)
 		}
 		if err != nil {
+			var bodyError *images.BodyCheckError
+			if errors.As(err, &bodyError) && json.Valid(bodyError.Report) {
+				if e := os.WriteFile(filepath.Join(dir, "body-report.json"), bodyError.Report, 0600); e != nil {
+					return nil, fmt.Errorf("diagnostic_storage_failed")
+				}
+			}
 			meta, _ := json.Marshal(map[string]string{"stage": stage, "error": err.Error()})
 			if e := os.WriteFile(filepath.Join(dir, "failure.json"), meta, 0600); e != nil {
 				return nil, fmt.Errorf("diagnostic_storage_failed")

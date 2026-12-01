@@ -3,6 +3,7 @@ import io
 import threading
 import math
 import struct
+import json
 import cv2
 import numpy as np
 import onnxruntime as ort
@@ -107,7 +108,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        if self.path not in ("/remove", "/face/validate", "/face/protect", "/face/compare", "/face/garment-upper", "/body/validate", "/body/check", "/body/pose-check", "/body/guide"):
+        if self.path not in ("/remove", "/face/validate", "/face/protect", "/face/compare", "/face/garment-upper", "/face/garment-upper-base", "/body/validate", "/body/check", "/body/pose-check", "/body/guide"):
             self.send_error(404); return
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -138,6 +139,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/face/validate":
                 face_guard.validate(data)
                 self.send_response(204); self.end_headers(); return
+            if self.path == '/face/garment-upper-base':
+                if len(data)<8:raise ValueError('face_protection_failed')
+                old_size,base_size=struct.unpack('>II',data[:8])
+                remaining=len(data)-8-old_size-base_size
+                if not all(0<n<=5*1024*1024 for n in (old_size,base_size,remaining)):
+                    raise ValueError('face_protection_failed')
+                output=garment_guard.protect(data[8:8+old_size],data[8+old_size+base_size:],data[8+old_size:8+old_size+base_size])
+                self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('Content-Length',str(len(output)))
+                self.end_headers();self.wfile.write(output);return
             if self.path in ("/face/protect", "/face/compare", "/face/garment-upper"):
                 if len(data) < 4:
                     raise ValueError("face_protection_failed")
@@ -167,7 +177,13 @@ class Handler(BaseHTTPRequestHandler):
             code = str(error)
             if self.path.startswith('/body/'):
                 if code not in ('body_not_clear','body_frame_incomplete','body_limbs_occluded','body_proportions_changed','body_pose_changed'): code='body_protection_failed'
-                self.send_response(422);self.send_header('X-Body-Error',code);self.end_headers()
+                self.send_response(422);self.send_header('X-Body-Error',code)
+                report=getattr(error,'report',None)
+                if report is not None:
+                    payload=json.dumps(report,allow_nan=False).encode()
+                    self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(payload)))
+                    self.end_headers();self.wfile.write(payload)
+                else:self.end_headers()
             elif self.path.startswith("/face/"):
                 if code not in ("face_not_clear", "face_pose_changed", "garment_region_not_clear", "edit_region_canvas_mismatch"):
                     code = "face_protection_failed"

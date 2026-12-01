@@ -19,8 +19,8 @@ func invalidInput(code string) error    { return &preflightError{code: code} }
 // Check stored inputs rather than trusting caller-provided file sizes. This is
 // used before quota reservation and again when a queued task actually executes.
 func (s *Service) preflight(ctx context.Context, item *domain.Consultation) error {
-	if item.Studio != nil && len(item.Studio.EditRegion) > 0 {
-		if item.Studio.EditScope != "upper" || (item.Module != "tryon" && item.Module != "outfit") || !s.fixedBase(item) || s.FaceGuard == nil || images.ValidateRegion(item.Studio.EditRegion) != nil {
+	if item.Studio != nil && (item.Studio.EditScope != "" || len(item.Studio.EditRegion) > 0) {
+		if images.ValidateEditScope(item.Studio.EditScope, item.Studio.EditRegion) != nil || (item.Module != "tryon" && item.Module != "outfit") || !s.fixedBase(item) || s.FaceGuard == nil {
 			return invalidInput("invalid_edit_region")
 		}
 	}

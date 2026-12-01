@@ -37,3 +37,17 @@ func TestFixedParametersCarryFullLookAndDoNotClaimPreviousResult(t *testing.T) {
 		t.Fatal(params)
 	}
 }
+
+func TestUpperGarmentPromptKeepsPoseAndUnderlayer(t *testing.T) {
+	item := &domain.Consultation{Module: "tryon", Studio: &domain.StudioContext{EditScope: "upper"}}
+	prompt := fixedParameters(item, "base")["preferences"].(string)
+	for _, required := range []string{"不能改成侧身", "保留第一张已有内搭", "不得移动手臂或手"} {
+		if !strings.Contains(prompt, required) {
+			t.Fatalf("missing upper-region instruction: %s", required)
+		}
+	}
+	item.Studio.EditScope = ""
+	if strings.Contains(fixedParameters(item, "base")["preferences"].(string), "上衣区域编辑约束") {
+		t.Fatal("upper-region instruction leaked to unrestricted edit")
+	}
+}

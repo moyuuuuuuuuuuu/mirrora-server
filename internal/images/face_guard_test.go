@@ -51,3 +51,33 @@ func TestFaceGuardContractAndFailure(t *testing.T) {
 		t.Fatal("unsafe fallback", err)
 	}
 }
+
+func TestGarmentGuardKeepsOriginalBaseSeparateFromPreviousResult(t *testing.T) {
+	var output bytes.Buffer
+	png.Encode(&output, image.NewNRGBA(image.Rect(0, 0, 4, 4)))
+	previous, base, result := []byte("previous-styling"), []byte("immutable-body"), []byte("new-fabric")
+	called := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called++
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/face/garment-upper-base" || len(body) < 8 {
+			t.Error("wrong garment protocol")
+			w.WriteHeader(400)
+			return
+		}
+		a, b := int(binary.BigEndian.Uint32(body[:4])), int(binary.BigEndian.Uint32(body[4:8]))
+		if !bytes.Equal(body[8:8+a], previous) || !bytes.Equal(body[8+a:8+a+b], base) || !bytes.Equal(body[8+a+b:], result) {
+			t.Error("original body replaced by generated parent")
+		}
+		w.Write(output.Bytes())
+	}))
+	defer server.Close()
+	g := FaceGuard{Endpoint: server.URL}
+	got, err := g.GarmentUpperFromBase(t.Context(), previous, base, result)
+	if err != nil || !bytes.Equal(got, output.Bytes()) || called != 1 {
+		t.Fatal("missing garment output", err)
+	}
+	if _, err = g.GarmentUpperFromBase(t.Context(), previous, nil, result); err == nil || called != 1 {
+		t.Fatal("missing immutable base reached processor")
+	}
+}

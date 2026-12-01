@@ -26,13 +26,8 @@ func (s *Service) normalizeStudio(ctx context.Context, userID int64, studio *dom
 	}
 	var out domain.StudioContext
 	json.Unmarshal(encoded, &out)
-	if (len(out.EditRegion) > 0 && out.EditScope != "upper") || (len(out.EditRegion) == 0 && out.EditScope != "") {
+	if images.ValidateEditScope(out.EditScope, out.EditRegion) != nil {
 		return nil, "", invalidInput("invalid_edit_region")
-	}
-	if len(out.EditRegion) > 0 {
-		if err := images.ValidateRegion(out.EditRegion); err != nil {
-			return nil, "", invalidInput("invalid_edit_region")
-		}
 	}
 	if out.Look.Version != 1 || len(out.Look.Slots) > 4 {
 		return nil, "", invalidInput("invalid_studio_state")

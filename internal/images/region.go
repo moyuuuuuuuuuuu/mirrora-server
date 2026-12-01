@@ -10,6 +10,21 @@ import (
 )
 
 // Explicit polygon in confirmed-base canvas coordinates. No anatomical warp.
+// An upper edit without a polygon uses the semantic garment boundary. A
+// supplied polygon remains an additional hard limit, never silently ignored.
+func ValidateEditScope(scope string, polygon [][2]float64) error {
+	if scope == "" && len(polygon) == 0 {
+		return nil
+	}
+	if scope != "upper" {
+		return fmt.Errorf("invalid_edit_region")
+	}
+	if len(polygon) > 0 {
+		return ValidateRegion(polygon)
+	}
+	return nil
+}
+
 func ValidateRegion(p [][2]float64) error {
 	if len(p) < 3 || len(p) > 32 {
 		return fmt.Errorf("invalid_edit_region")

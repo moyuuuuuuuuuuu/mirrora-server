@@ -8,6 +8,22 @@ import (
 	"testing"
 )
 
+func TestSemanticScopeStillValidatesExplicitBounds(t *testing.T) {
+	valid := [][2]float64{{.2, .2}, {.8, .2}, {.8, .7}, {.2, .7}}
+	for _, tc := range []struct {
+		scope   string
+		polygon [][2]float64
+		ok      bool
+	}{
+		{"", nil, true}, {"upper", nil, true}, {"upper", valid, true},
+		{"", valid, false}, {"lower", nil, false}, {"upper", [][2]float64{{0, 0}, {1, 0}}, false},
+	} {
+		if err := ValidateEditScope(tc.scope, tc.polygon); (err == nil) != tc.ok {
+			t.Fatalf("scope=%q polygon=%v: %v", tc.scope, tc.polygon, err)
+		}
+	}
+}
+
 func TestRegionCopiesProtectedPixelsExactly(t *testing.T) {
 	a := image.NewNRGBA(image.Rect(0, 0, 100, 100))
 	b := image.NewNRGBA(a.Bounds())

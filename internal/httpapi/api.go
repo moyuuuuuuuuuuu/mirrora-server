@@ -467,7 +467,7 @@ func authProblem(w http.ResponseWriter, err error) {
 		problem(w, 503, code)
 	case "face_not_clear", "face_pose_changed", "face_protection_failed":
 		problem(w, 422, code)
-	case "body_frame_incomplete", "body_limbs_occluded", "body_not_clear", "body_proportions_changed", "body_pose_changed", "person_base_unconfirmed", "person_base_required", "invalid_studio_state":
+	case "body_frame_incomplete", "body_limbs_occluded", "body_not_clear", "body_proportions_changed", "body_pose_changed", "person_base_unconfirmed", "person_base_required", "invalid_studio_state", "invalid_edit_region":
 		problem(w, 422, code)
 	case "rate_limited", "code_too_frequent", "consultation_quota_exceeded", "consultation_in_progress", "consultation_queue_full":
 		w.Header().Set("Retry-After", "60")

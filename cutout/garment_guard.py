@@ -5,7 +5,60 @@ import numpy as np
 from PIL import Image
 from rembg import new_session
 from face_guard import decode
-from scipy.interpolate import RBFInterpolator
+
+
+def row_runs(row):
+    edges=np.diff(np.r_[False,row,False].astype(np.int8))
+    return list(zip(np.flatnonzero(edges==1),np.flatnonzero(edges==-1)-1))
+
+
+def cover_forearm_edges(reference,result,cloth,original_cloth,pose):
+    """Expand existing sleeve fabric over small exposed forearm slivers.
+
+    Only fabric is resampled, along its own scanline; no person pixels or joint
+    positions move. Missing sleeves, large gaps and non-upright forearms are not
+    reconstructed. Those remain visible to the unchanged downstream checks.
+    """
+    h,w=cloth.shape
+    torso=np.linalg.norm((pose[11]+pose[12]-pose[23]-pose[24])/2)
+    limit=min(12.,torso*.035)
+    result=result.copy();cloth=cloth.copy()
+    for elbow,wrist in [(13,15),(14,16)]:
+        e,q=pose[elbow],pose[wrist];dy=q[1]-e[1]
+        if dy<torso*.2 or abs(q[0]-e[0])>dy*.5:continue
+        start=max(0,int(np.ceil(e[1])));end=min(h,int(np.floor(q[1])))
+        for y in range(start,end):
+            cx=e[0]+(q[0]-e[0])*(y-e[1])/dy
+            original=[(l,r) for l,r in row_runs(reference[y,:,3]>127) if l<=cx<=r]
+            if len(original)!=1:continue
+            sl,sr=original[0]
+            # A joined torso/arm silhouette is ambiguous, not a sleeve target.
+            if sr-sl>torso*.32:continue
+            candidates=[(l,r) for l,r in row_runs(cloth[y]>127)
+                        if l-limit<=cx<=r+limit and r-l<torso*.4]
+            if len(candidates)!=1:continue
+            l,r=candidates[0];width=r-l
+            if width<8:continue
+            left=max(0,l-sl+2);right=max(0,sr-r+2)
+            # Do not turn a short sleeve into a long sleeve, extend a large gap,
+            # or use a previous generated garment to infer the original body.
+            if not left+right or max(left,right)>limit or (left+right)/width>.22:continue
+            exposed=(reference[y,:,3]>127)&(cloth[y]<128)&(original_cloth[y]<128)
+            if not np.any(exposed[max(0,sl):min(w,sr+1)]):continue
+            # Fade the displacement at the elbow and stop before the hand.
+            taper=min(1.,(y-start)/max(1,torso*.04),(end-1-y)/max(1,torso*.04))
+            nl=max(0,int(np.floor(l-left*max(0,taper))))
+            nr=min(w-1,int(np.ceil(r+right*max(0,taper))))
+            if nl==l and nr==r:continue
+            x=np.linspace(l,r,nr-nl+1).astype(np.float32)[None,:]
+            pixels=result[y:y+1].astype(np.float32)
+            pixels[:,:,:3]*=pixels[:,:,3:4]/255
+            sampled=cv2.remap(pixels,x,np.zeros_like(x),cv2.INTER_LINEAR)
+            np.divide(sampled[:,:,:3],sampled[:,:,3:4]/255,out=sampled[:,:,:3],where=sampled[:,:,3:4]>0)
+            result[y,nl:nr+1]=np.uint8(np.round(np.clip(sampled[0],0,255)))
+            cloth[y,nl:nr+1]=255
+    return result,cloth
+
 
 class GarmentGuard:
     def __init__(self,body_guard=None):
@@ -26,50 +79,32 @@ class GarmentGuard:
             raise ValueError('garment_region_not_clear')
         return mask
 
-    def protect(self,source_data,result_data):
+    def protect(self,source_data,result_data,reference_data=None):
         source,result=decode(source_data),decode(result_data)
         if source.shape!=result.shape:raise ValueError('edit_region_canvas_mismatch')
+        reference_data=source_data if reference_data is None else reference_data
+        reference=decode(reference_data)
+        if reference.shape!=source.shape:raise ValueError('edit_region_canvas_mismatch')
         a,b=self.mask(source),self.mask(result)
+        original_cloth=a if reference_data==source_data else self.mask(reference)
         # Include the old fabric's antialiased fringe, otherwise a thin outline
         # of the original shirt can remain around the new garment.
         a=cv2.dilate(a,np.ones((7,7),np.uint8))
-        protected=np.zeros(source.shape[:2],np.uint8)
         if getattr(self,'body_guard',None) is not None:
-            s=self.body_guard.locate(source_data);r=self.body_guard.locate(result_data)
-            h,w=source.shape[:2]
-            indices=[0,11,12,13,14,15,16,23,24]
-            corners=np.array([[0,0],[w-1,0],[0,h-1],[w-1,h-1]],float)
-            target=np.vstack([s[indices],corners]);origin=np.vstack([r[indices],corners])
-            yy,xx=np.mgrid[:h,:w]
-            # Smooth fabric displacement avoids skinny triangles around nearly
-            # collinear wrists/hips. The original person is never resampled.
-            mapper=RBFInterpolator(target,origin-target,kernel='thin_plate_spline',smoothing=2)
-            grid=np.column_stack([xx.ravel(),yy.ravel()])
-            delta=np.vstack([mapper(grid[i:i+32768]) for i in range(0,len(grid),32768)])
-            coords=(grid+delta).reshape(h,w,2).astype(np.float32)
-            dx_y,dx_x=np.gradient(coords[:,:,0]);dy_y,dy_x=np.gradient(coords[:,:,1])
-            jac=dx_x*dy_y-dx_y*dy_x
-            if np.any((jac<.5)|(jac>2)):raise ValueError('garment_region_not_clear')
-            # Warp fabric only, never the original human pixels. Joint targets
-            # come from the immutable input; detection thresholds stay unchanged.
-            rgb=result.astype(np.float32);rgb[:,:,:3]*=rgb[:,:,3:4]/255
-            warped=cv2.remap(rgb,coords[:,:,0],coords[:,:,1],cv2.INTER_LINEAR)
-            np.divide(warped[:,:,:3],warped[:,:,3:4]/255,out=warped[:,:,:3],where=warped[:,:,3:4]>0)
-            result=np.uint8(np.round(np.clip(warped,0,255)))
-            b=cv2.remap(b,coords[:,:,0],coords[:,:,1],cv2.INTER_LINEAR)
+            s=self.body_guard.locate(reference_data)
+            # Clothing changes shift estimated joints; warping fabric from that
+            # delta introduced cuff tears. Keep the aligned fabric unwarped.
             # Clothing parser occasionally labels lower-body shadows as upper
             # wear; do not let these fragments edit trousers or feet.
             torso=np.linalg.norm((s[11]+s[12]-s[23]-s[24])/2)
-            top=int(min(s[11,1],s[12,1])-.3*torso)
             bottom=int(max(s[23,1],s[24,1])+.18*torso)
-            a[:max(0,top)]=0;b[:max(0,top)]=0;a[bottom:]=0;b[bottom:]=0
-            for hand in [[15,17,19,21],[16,18,20,22]]:
-                cv2.fillConvexPoly(protected,cv2.convexHull(np.round(s[hand]).astype(np.int32)),255)
-            radius=max(3,round(torso*.025))
-            protected=cv2.dilate(protected,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(radius*2+1,radius*2+1)))
+            a[bottom:]=0;b[bottom:]=0
+            # The semantic neckline supplies the top boundary. A horizontal
+            # shoulder-relative cut sliced through raised collars.
+            result,b=cover_forearm_edges(reference,result,b,original_cloth,s)
         # The union also clears old fabric where the new silhouette is smaller.
         hard=np.uint8((np.maximum(a,b)>127)*255)
-        hard[protected>0]=0
+
         # Feather inward only. Every pixel outside the clothing mask is exact.
         weight=np.minimum(cv2.distanceTransform(hard,cv2.DIST_L2,5)/2,1)[:,:,None]
         sa=source[:,:,3:4].astype(float)/255;ra=result[:,:,3:4].astype(float)/255

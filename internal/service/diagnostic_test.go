@@ -3,10 +3,12 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/png"
 	"mirror/server/internal/domain"
+	"mirror/server/internal/images"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,5 +39,23 @@ func TestDiagnosticRetainsRawOnFailureOnlyForAllowlistedUser(t *testing.T) {
 	item.ID = "1123456789abcdef01234567"
 	if s.diagnosticStage(item, "raw", nil) != nil {
 		t.Fatal("unrelated user retained")
+	}
+}
+
+func TestBodyReportOnlyRetainedForDiagnosticAccount(t *testing.T) {
+	s := &Service{DiagnosticDir: t.TempDir(), DiagnosticUserID: 8}
+	next := func(context.Context, []byte) ([]byte, error) {
+		return nil, &images.BodyCheckError{Code: "body_proportions_changed", Report: json.RawMessage(`{"version":1}`)}
+	}
+	for _, id := range []int64{8, 9} {
+		item := &domain.Consultation{ID: fmt.Sprintf("%024x", id), UserID: id}
+		_, err := s.diagnosticStage(item, "body", next)(t.Context(), nil)
+		if err == nil || err.Error() != "body_proportions_changed" {
+			t.Fatal(err)
+		}
+		_, fileErr := os.Stat(filepath.Join(s.DiagnosticDir, item.ID, "body-report.json"))
+		if (fileErr == nil) != (id == 8) {
+			t.Fatal("report retention scope", id, fileErr)
+		}
 	}
 }

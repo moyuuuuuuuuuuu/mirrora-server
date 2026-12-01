@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,14 @@ import (
 )
 
 type BodyGuard struct{ Endpoint string }
+
+// BodyCheckError retains measurements privately, while Error stays a safe code.
+type BodyCheckError struct {
+	Code   string
+	Report json.RawMessage
+}
+
+func (e *BodyCheckError) Error() string { return e.Code }
 
 func (g *BodyGuard) request(ctx context.Context, path string, data []byte) ([]byte, error) {
 	if g.Endpoint == "" {
@@ -37,6 +46,15 @@ func (g *BodyGuard) request(ctx context.Context, path string, data []byte) ([]by
 		code := resp.Header.Get("X-Body-Error")
 		if code != "body_not_clear" && code != "body_frame_incomplete" && code != "body_limbs_occluded" && code != "body_proportions_changed" && code != "body_pose_changed" {
 			code = "body_protection_failed"
+		}
+		if resp.StatusCode == 422 && (path == "/body/check" || path == "/body/pose-check") {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+			var report struct {
+				Version int `json:"version"`
+			}
+			if readErr == nil && len(body) <= 64<<10 && json.Unmarshal(body, &report) == nil && report.Version == 1 {
+				return nil, &BodyCheckError{Code: code, Report: body}
+			}
 		}
 		return nil, fmt.Errorf("%s", code)
 	}

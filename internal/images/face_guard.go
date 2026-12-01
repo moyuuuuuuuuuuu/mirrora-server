@@ -63,6 +63,23 @@ func (g *FaceGuard) Protect(ctx context.Context, source, result []byte) ([]byte,
 func (g *FaceGuard) GarmentUpper(ctx context.Context, source, result []byte) ([]byte, error) {
 	return g.pair(ctx, "/face/garment-upper", source, result)
 }
+
+// The previous result supplies protected styling; the immutable base supplies
+// the body boundary. Never infer anatomy from a previous generated sleeve.
+func (g *FaceGuard) GarmentUpperFromBase(ctx context.Context, source, base, result []byte) ([]byte, error) {
+	for _, data := range [][]byte{source, base, result} {
+		if len(data) == 0 || len(data) > 5<<20 {
+			return nil, fmt.Errorf("face_protection_failed")
+		}
+	}
+	data := make([]byte, 8, 8+len(source)+len(base)+len(result))
+	binary.BigEndian.PutUint32(data[:4], uint32(len(source)))
+	binary.BigEndian.PutUint32(data[4:8], uint32(len(base)))
+	data = append(data, source...)
+	data = append(data, base...)
+	data = append(data, result...)
+	return g.request(ctx, "/face/garment-upper-base", data)
+}
 func (g *FaceGuard) Compare(ctx context.Context, source, result []byte) ([]byte, error) {
 	return g.pair(ctx, "/face/compare", source, result)
 }
