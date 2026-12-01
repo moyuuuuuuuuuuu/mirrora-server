@@ -14,7 +14,7 @@ cat > "$fixture_dir/bin/docker-compose" <<'MOCK'
 printf '%s\n' "$*" >> "$MIRRORA_TEST_LOG"
 case "$*" in
   *'config --quiet'*) exit 0;;
-  *'build --pull server'*) [ "${MIRRORA_TEST_FAIL:-}" != build ]; exit $?;;
+  *'build --pull cutout server'*) [ "${MIRRORA_TEST_FAIL:-}" != build ]; exit $?;;
   *'--entrypoint sh server'*) printf '%s' "$MIRRORA_TEST_ORIGIN"; exit 0;;
   *'--entrypoint mirror-sync-static'*)
     asset_dir=
@@ -66,6 +66,7 @@ grep -q 'stop server' "$MIRRORA_TEST_LOG"
 ! grep -q 'up -d' "$MIRRORA_TEST_LOG"
 export MIRRORA_TEST_FAIL=
 run_case success
+grep -q 'build --pull cutout server' "$MIRRORA_TEST_LOG"
 sync_line=$(grep -n -- '--entrypoint mirror-sync-static' "$MIRRORA_TEST_LOG" | cut -d: -f1)
 stop_line=$(grep -n 'stop server' "$MIRRORA_TEST_LOG" | cut -d: -f1)
 private_line=$(grep -n -- '--entrypoint mirror-private-assets' "$MIRRORA_TEST_LOG" | cut -d: -f1)

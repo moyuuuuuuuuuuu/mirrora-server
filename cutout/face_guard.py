@@ -5,10 +5,12 @@ beautification or skin smoothing. Ambiguous faces/poses fail closed.
 """
 import io
 import os
+import hashlib
 import cv2
 import numpy as np
 import mediapipe as mp
 from PIL import Image, ImageOps
+from matte import background_hint,png_options
 
 OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109]
 ANCHORS = [33,133,362,263,1,61,291]
@@ -23,9 +25,11 @@ def decode(data):
 
 class FaceGuard:
     def __init__(self):
+        model=os.getenv("FACE_MODEL", "/opt/models/face_landmarker.task")
+        with open(model,'rb') as file:self.model_sha256=hashlib.sha256(file.read()).hexdigest()
         self.detector = mp.tasks.vision.FaceLandmarker.create_from_options(
             mp.tasks.vision.FaceLandmarkerOptions(
-                base_options=mp.tasks.BaseOptions(model_asset_path=os.getenv("FACE_MODEL", "/opt/models/face_landmarker.task")),
+                base_options=mp.tasks.BaseOptions(model_asset_path=model),
                 running_mode=mp.tasks.vision.RunningMode.IMAGE,
                 num_faces=2, min_face_detection_confidence=0.65,
                 min_face_presence_confidence=0.65,
@@ -116,7 +120,7 @@ class FaceGuard:
             x,y=np.round(point).astype(int)
             if not (0<=y<mask.shape[0] and 0<=x<mask.shape[1]) or mask[y,x]<0.999:
                 raise ValueError("face_pose_changed")
-        out = io.BytesIO(); Image.fromarray(output).save(out,format="PNG",optimize=True)
+        out = io.BytesIO(); Image.fromarray(output).save(out,format="PNG",optimize=True,**png_options(background_hint(result_data)))
         if out.tell() > 5*1024*1024:
             raise ValueError("face_protection_failed")
         return out.getvalue(),mask,warped

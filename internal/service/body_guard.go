@@ -32,7 +32,26 @@ func (s *Service) bodyProcessor(item *domain.Consultation) images.Processor {
 		if err != nil {
 			return nil, err
 		}
-		if err = s.BodyGuard.Check(ctx, source, result, item.Module == "pose"); err != nil {
+		if item.Studio.EditScope == "upper" && (item.Module == "tryon" || item.Module == "outfit") {
+			preserved := source
+			if item.ParentConsultationID != "" {
+				parent, e := s.editParent(ctx, item.UserID, item.ParentConsultationID)
+				if e != nil {
+					return nil, e
+				}
+				if parent.Studio == nil || parent.Studio.BaseID != item.Studio.BaseID {
+					return nil, invalidInput("invalid_parent_consultation")
+				}
+				preserved, err = storage.ReadPrivate(ctx, s.store, parent.ResultImageURL)
+				if err != nil {
+					return nil, err
+				}
+			}
+			err = s.BodyGuard.CheckUpperFromBase(ctx, source, preserved, result)
+		} else {
+			err = s.BodyGuard.Check(ctx, source, result, item.Module == "pose")
+		}
+		if err != nil {
 			return nil, err
 		}
 		return result, nil

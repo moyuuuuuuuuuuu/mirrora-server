@@ -1,0 +1,11 @@
+type: Workflow
+version: 1.0.0
+main:
+    id: 7714209315700310035
+    name: mirror_official_cloth_probe
+    desc: 官方Doubao-Seedream-4.0积分插件隔离排查：与原生图像节点对照，保留code/msg/log_id和全部实际输出；原确认底图、服装素材与照片位置参考不变。仅本地诊断，不用于正式业务，不放宽脸部、体型及姿态检查。
+    icon: plugin_icon/workflow.png
+    version: ""
+    flowMode: 0
+    commitId: ""
+sub: []

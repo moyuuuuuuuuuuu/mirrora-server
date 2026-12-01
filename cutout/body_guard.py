@@ -1,13 +1,44 @@
 """Conservative 2D landmark checks, not a measurement of hidden body shape."""
 import io
 import os
+import hashlib
 import numpy as np
 import mediapipe as mp
 from PIL import Image, ImageDraw
-from face_guard import decode
+from face_guard import FaceGuard,decode
+from visible_geometry import visible_geometry
+from pose_precision import PosePrecision
 
 JOINTS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
 LIMBS = [(11,13),(13,15),(12,14),(14,16),(23,25),(25,27),(24,26),(26,28)]
+DEFAULT_POSE_MODEL='/opt/models/pose_landmarker_heavy.task'
+
+def fixed_pose_image(points,size,silhouette=None,photo=None):
+    """A model reference on the original canvas; never corrects/reposes it."""
+    image=Image.new('RGB',size,(238,235,229))
+    if silhouette is not None:
+        alpha=np.asarray(silhouette)
+        if alpha.shape!=(size[1],size[0]) or not np.any(alpha>127) or np.all(alpha>127):
+            raise ValueError('body_not_clear')
+        # Visible photographic outline only, not a reconstruction of anatomy
+        # underneath clothes. No dilation, scaling, centering or reposing.
+        image.paste((170,176,180),(0,0,size[0],size[1]),Image.fromarray(alpha.astype(np.uint8)))
+    if photo is not None:
+        rgba=np.asarray(photo)
+        if rgba.shape!=(size[1],size[0],4):raise ValueError('body_not_clear')
+        # Generation reference only: preserve photographic clothing/limb cues
+        # rather than replacing them with a flat gray silhouette. No resampling
+        # or body fitting. The independent checks never consume this overlay.
+        image=Image.alpha_composite(Image.new('RGBA',size,(238,235,229,255)),Image.fromarray(rgba.astype(np.uint8))).convert('RGB')
+    draw=ImageDraw.Draw(image)
+    width=max(2,round(min(size)*.009));radius=max(3,width)
+    for a,b in LIMBS+[(11,12),(11,23),(12,24),(23,24)]:
+        draw.line([tuple(points[a]),tuple(points[b])],fill=(55,85,110),width=width)
+    head=(points[2]+points[5])/2;shoulder=(points[11]+points[12])/2
+    if photo is None:draw.line([tuple(head),tuple(shoulder)],fill=(55,85,110),width=width)
+    for p in ([head,*points[JOINTS]] if photo is None else points[JOINTS]):
+        x,y=p;draw.ellipse((x-radius,y-radius,x+radius,y+radius),fill=(45,105,130))
+    output=io.BytesIO();image.save(output,format='PNG');return output.getvalue()
 
 
 class BodyCheckFailure(ValueError):
@@ -58,11 +89,15 @@ def diagnostic_report(source,result,a,b):
         evidence['evidence_class']='unchanged_pixels' if evidence['pixels_exact'] else 'changed_or_unaligned_pixels_unresolved'
         evidence['estimator_drift_in_unchanged_segment']=bool(evidence['pixels_exact'] and abs(absolute)>1e-6)
     return {'version':1,'same_canvas':same_canvas,'patch_radius_px':35,
+            'visible_geometry':visible_geometry(source,result,a),
             'normalized_length_change':(bl/al-1).tolist(),
             'segments':[list(v) for v in segments],
             'segment_evidence':segment_evidence,
             'source_torso_px':at,'result_torso_px':bt,
             'torso_length_change':bt/at-1,
+            'fixed_canvas_length_change':absolute_change.tolist()+[bt/at-1]+[(float(y)/float(x))*(bt/at)-1 if x>.0001 else None for x,y in zip(ah,bh)],
+            'fixed_canvas_measurements':['left_upper_arm','left_forearm','right_upper_arm','right_forearm','left_thigh','left_lower_leg','right_thigh','right_lower_leg','shoulder_width','hip_width','torso','eye_span','head_to_shoulder'],
+            'fixed_canvas_joint_displacement':(np.linalg.norm(b[JOINTS]-a[JOINTS],axis=1)/at).tolist(),
             'assessment':'diagnostic_only_not_anatomical_ground_truth',
             'head_ratio_change':[float(y/x-1) if x>.0001 else None for x,y in zip(ah,bh)],
             'normalized_joint_displacement':np.linalg.norm(bg-ag,axis=1).tolist(),
@@ -112,11 +147,44 @@ def compare(source, result, pose=False):
             if np.dot(u,v)/(np.linalg.norm(u)*np.linalg.norm(v))>-.92:
                 raise ValueError('body_pose_changed')
 
+
+def compare_fixed_canvas(source, result):
+    """Same person canvas: test lengths separately, without a moving divisor.
+
+    Generic compare intentionally removes global scale/translation for pose
+    candidates. An aligned garment composite has neither freedom: using two
+    estimated torso lengths compounds independent estimator errors and can
+    hide a uniform body scaling. Keep the same 8% and .10 limits, but measure
+    torso, limbs, head and displacement independently in source coordinates.
+    """
+    geometry(source);geometry(result)
+    def measurements(p):
+        shoulder=(p[11]+p[12])/2;hip=(p[23]+p[24])/2
+        return np.array([np.linalg.norm(p[a]-p[b]) for a,b in LIMBS+[(11,12),(23,24)]]+
+                        [np.linalg.norm(shoulder-hip),np.linalg.norm(p[2]-p[5]),
+                         np.linalg.norm((p[2]+p[5])/2-shoulder)])
+    a,b=measurements(source),measurements(result)
+    if not np.all(np.isfinite(a)) or not np.all(np.isfinite(b)) or np.any(a<=0) or np.any(b<=0):
+        raise ValueError('body_not_clear')
+    if np.max(np.abs(b/a-1))>.08:
+        raise ValueError('body_proportions_changed')
+    if np.max(np.linalg.norm(result[JOINTS]-source[JOINTS],axis=1))/a[10]>.10:
+        raise ValueError('body_pose_changed')
+
 class BodyGuard:
-    def __init__(self):
+    def __init__(self,face_guard=None):
+        model=os.getenv('POSE_MODEL',DEFAULT_POSE_MODEL)
+        with open(model,'rb') as file:self.eligibility_model_sha256=hashlib.sha256(file.read()).hexdigest()
+        self.precision=PosePrecision()
+        self.model_sha256=self.precision.model_sha256
+        # Whole-body SimCC bins are several original pixels wide. They cannot
+        # reliably measure eye span in a small full-length face. Use the same
+        # dedicated facial model on EVERY image, not a fallback after rejection.
+        self.face_guard=FaceGuard() if face_guard is None else face_guard
+        self.head_model_sha256=self.face_guard.model_sha256
         self.detector = mp.tasks.vision.PoseLandmarker.create_from_options(
             mp.tasks.vision.PoseLandmarkerOptions(
-                base_options=mp.tasks.BaseOptions(model_asset_path=os.getenv('POSE_MODEL','/opt/models/pose_landmarker_full.task')),
+                base_options=mp.tasks.BaseOptions(model_asset_path=model),
                 running_mode=mp.tasks.vision.RunningMode.IMAGE, num_poses=2,
                 min_pose_detection_confidence=.65, min_pose_presence_confidence=.65))
 
@@ -130,16 +198,53 @@ class BodyGuard:
             raise ValueError('body_not_clear')
         landmarks = detected.pose_landmarks[0]
         validate_landmarks(landmarks)
-        p = np.array([[v.x*w,v.y*h] for v in landmarks])
+        # Keep independent person-count/presence/crop eligibility above. Every
+        # eligible image then uses the same coordinate model, without fallback,
+        # smoothing, source landmark substitution, or per-image view selection.
+        p = self.precision.locate(rgb)
+        face,_=self.face_guard.locate(rgba)
+        eyes=np.array([face[[362,263]].mean(0),face[[33,133]].mean(0)])
+        if eyes.shape!=(2,2) or not np.all(np.isfinite(eyes)):
+            raise ValueError('body_not_clear')
+        # Independently measured eye centers, never copied from the reference.
+        # Limb/torso points and all comparison functions/thresholds are unchanged.
+        p[[2,5]]=eyes
         geometry(p)
         return p
 
-    def check(self, source, result, pose=False):
+    def fixed_guide(self,data):
+        rgba=decode(data);points=self.locate(data)
+        return fixed_pose_image(points,(rgba.shape[1],rgba.shape[0]),rgba[:,:,3],rgba)
+
+    def check(self, source, result, pose=False, upper=False, preserved=None):
         a,b=self.locate(source),self.locate(result)
+        preservation_evidence=None
         try:
-            compare(a,b,pose)
+            if upper:
+                # Upper-only editing has no authority to modify visible legs.
+                # Additional pixel veto; geometric checks still run afterwards.
+                if decode(source).shape!=decode(result).shape:
+                    raise ValueError('body_pose_changed')
+                evidence=visible_geometry(decode(source if preserved is None else preserved),decode(result),a)
+                preservation_evidence=evidence
+                if not evidence['same_canvas'] or any(
+                    v['rgba_changed_pixels'] for v in evidence.get('regions',[])
+                    if v['region']=='lower_visible'
+                ):
+                    raise ValueError('body_pose_changed')
+            if upper:
+                compare_fixed_canvas(a,b)
+            else:
+                compare(a,b,pose)
         except ValueError as error:
             report=diagnostic_report(decode(source),decode(result),a,b)
+            if getattr(self,'model_sha256',None):report['pose_model_sha256']=self.model_sha256
+            if getattr(self,'eligibility_model_sha256',None):report['eligibility_model_sha256']=self.eligibility_model_sha256
+            if getattr(self,'head_model_sha256',None):
+                report['head_model_sha256']=self.head_model_sha256
+                report['head_coordinates']='independent_facial_corner_midpoints_every_image'
+            if preservation_evidence is not None:report['preserved_look_geometry']=preservation_evidence
+            report['measurement_frame']='fixed_source_canvas' if upper else 'independent_torso_normalization'
             raise BodyCheckFailure(str(error),report) from error
 
     def guide(self, source):

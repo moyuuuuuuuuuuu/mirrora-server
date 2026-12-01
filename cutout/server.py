@@ -1,6 +1,5 @@
 """Private CPU person extraction. Receives bytes only; never fetches input URLs."""
 import io
-import threading
 import math
 import struct
 import json
@@ -10,19 +9,21 @@ import onnxruntime as ort
 ort.disable_telemetry_events()
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from PIL import Image, ImageOps
-from rembg import new_session, remove
+from rembg import remove
+from memory_sessions import new_cpu_session
+from processing_queue import ProcessingQueue
 from rembg.bg import alpha_matting_cutout
 from face_guard import FaceGuard
 from body_guard import BodyGuard
 from garment_guard import GarmentGuard
-from matte import person_mask, clean_matte, guided_edges
+from matte import person_mask, clean_matte, guided_edges, estimate_background_hint, png_options, defringe_uniform_background
 
 Image.MAX_IMAGE_PIXELS = 20_000_000
-session = new_session("u2net_human_seg", providers=["CPUExecutionProvider"])
-detail_session = new_session("isnet-general-use", providers=["CPUExecutionProvider"])
-lock = threading.Lock()
+session = new_cpu_session("u2net_human_seg")
+detail_session = new_cpu_session("isnet-general-use")
+processing_queue = ProcessingQueue()
 face_guard = FaceGuard()
-body_guard = BodyGuard()
+body_guard = BodyGuard(face_guard)
 garment_guard = GarmentGuard(body_guard)
 
 
@@ -80,8 +81,10 @@ def extract(data, rotation=0, perspective=0, auto=False):
         human = np.array(remove(source, session=session, only_mask=True))
         detail = np.array(remove(source, session=detail_session, only_mask=True))
         mask = guided_edges(person_mask(human,detail),source)
+        hint = estimate_background_hint(source,mask)
         result = alpha_matting_cutout(source,Image.fromarray(mask),240,10,3)
         result = clean_matte(result,mask)
+        result = defringe_uniform_background(source,result,mask,hint)
     alpha = result.getchannel("A")
     # Ignore weak background specks when sizing the stage, retain soft hair edges.
     bounds = alpha.point(lambda p: 255 if p > 32 else 0).getbbox()
@@ -93,7 +96,7 @@ def extract(data, rotation=0, perspective=0, auto=False):
     # Always leave a transparent safety margin; no floor, room or generated pixels.
     canvas = Image.new("RGBA", (result.width+16,result.height+16))
     canvas.paste(result,(8,8))
-    output = io.BytesIO(); canvas.save(output, format="PNG", optimize=True)
+    output = io.BytesIO(); canvas.save(output, format="PNG", optimize=True, **png_options(hint))
     if output.tell() > 5*1024*1024:
         raise ValueError("output_size")
     return output.getvalue()
@@ -108,15 +111,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        if self.path not in ("/remove", "/face/validate", "/face/protect", "/face/compare", "/face/garment-upper", "/face/garment-upper-base", "/body/validate", "/body/check", "/body/pose-check", "/body/guide"):
+        if self.path not in ("/remove", "/face/validate", "/face/protect", "/face/compare", "/face/garment-upper", "/face/garment-upper-base", "/face/garment-full-base", "/face/garment-upper-plate", "/face/garment-lower-material", "/face/garment-lower-plate", "/body/validate", "/body/check", "/body/upper-check", "/body/upper-base-check", "/body/pose-check", "/body/guide", "/body/fixed-guide"):
             self.send_error(404); return
         try:
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             size = 0
-        if not 0 < size <= 20*1024*1024:
+        if not 0 < size <= 20*1024*1024+(12 if self.path=='/face/garment-upper-plate' else 0):
             self.send_error(413); return
-        if not lock.acquire(blocking=False):
+        lease=processing_queue.reserve()
+        if lease is None or not lease.acquire():
             self.send_error(503); return
         try:
             self.connection.settimeout(30)
@@ -124,28 +128,49 @@ class Handler(BaseHTTPRequestHandler):
             if len(data) != size:
                 raise ValueError("incomplete_body")
             if self.path.startswith('/body/'):
-                if self.path == '/body/guide':
-                    output=body_guard.guide(data)
+                if self.path in ('/body/guide','/body/fixed-guide'):
+                    output=body_guard.fixed_guide(data) if self.path=='/body/fixed-guide' else body_guard.guide(data)
                     self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('Content-Length',str(len(output)))
                     self.end_headers();self.wfile.write(output);return
-                if self.path == '/body/validate':
+                if self.path == '/body/upper-base-check':
+                    if len(data)<8:raise ValueError('body_not_clear')
+                    base_size,old_size=struct.unpack('>II',data[:8])
+                    remaining=len(data)-8-base_size-old_size
+                    if not all(0<n<=5*1024*1024 for n in (base_size,old_size,remaining)):
+                        raise ValueError('body_not_clear')
+                    body_guard.check(data[8:8+base_size],data[8+base_size+old_size:],upper=True,preserved=data[8+base_size:8+base_size+old_size])
+                elif self.path == '/body/validate':
                     body_guard.locate(data)
                 else:
                     if len(data)<4: raise ValueError('body_not_clear')
                     split=struct.unpack('>I',data[:4])[0]
                     if not 0<split<=5*1024*1024 or len(data)<=4+split: raise ValueError('body_not_clear')
-                    body_guard.check(data[4:4+split],data[4+split:],self.path=='/body/pose-check')
+                    body_guard.check(data[4:4+split],data[4+split:],self.path=='/body/pose-check',self.path=='/body/upper-check')
                 self.send_response(204);self.end_headers();return
             if self.path == "/face/validate":
                 face_guard.validate(data)
                 self.send_response(204); self.end_headers(); return
-            if self.path == '/face/garment-upper-base':
+            if self.path in ('/face/garment-lower-material','/face/garment-lower-plate'):
+                output=garment_guard.lower_material(data,preserve_canvas=self.path.endswith('-plate'))
+                self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('Content-Length',str(len(output)))
+                self.end_headers();self.wfile.write(output);return
+            if self.path == '/face/garment-upper-plate':
+                if len(data)<12:raise ValueError('face_protection_failed')
+                old_size,base_size,plate_size=struct.unpack('>III',data[:12])
+                last=12+old_size+base_size+plate_size
+                if not all(0<n<=5*1024*1024 for n in (old_size,base_size,plate_size,len(data)-last)):
+                    raise ValueError('face_protection_failed')
+                output=garment_guard.protect(data[12:12+old_size],data[last:],data[12+old_size:12+old_size+base_size],data[12+old_size+base_size:last])
+                self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('Content-Length',str(len(output)))
+                self.end_headers();self.wfile.write(output);return
+            if self.path in ('/face/garment-upper-base','/face/garment-full-base'):
                 if len(data)<8:raise ValueError('face_protection_failed')
                 old_size,base_size=struct.unpack('>II',data[:8])
                 remaining=len(data)-8-old_size-base_size
                 if not all(0<n<=5*1024*1024 for n in (old_size,base_size,remaining)):
                     raise ValueError('face_protection_failed')
-                output=garment_guard.protect(data[8:8+old_size],data[8+old_size+base_size:],data[8+old_size:8+old_size+base_size])
+                process=garment_guard.protect_full if self.path=='/face/garment-full-base' else garment_guard.protect
+                output=process(data[8:8+old_size],data[8+old_size+base_size:],data[8+old_size:8+old_size+base_size])
                 self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('Content-Length',str(len(output)))
                 self.end_headers();self.wfile.write(output);return
             if self.path in ("/face/protect", "/face/compare", "/face/garment-upper"):
@@ -191,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_error(422, "person_cutout_failed")
         finally:
-            lock.release()
+            lease.release()
 
 
 if __name__ == "__main__":

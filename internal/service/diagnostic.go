@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mirror/server/internal/coze"
 	"mirror/server/internal/domain"
 	"mirror/server/internal/images"
 	"os"
@@ -13,6 +14,33 @@ import (
 )
 
 var diagnosticID = regexp.MustCompile(`^[a-f0-9]{24}$`)
+
+func (s *Service) diagnosticRecord(item *domain.Consultation, name string, data []byte) error {
+	if s.DiagnosticDir == "" || s.DiagnosticUserID <= 0 || item.UserID != s.DiagnosticUserID {
+		return nil
+	}
+	if !diagnosticID.MatchString(item.ID) || name != filepath.Base(name) {
+		return fmt.Errorf("diagnostic_invalid_id")
+	}
+	dir := filepath.Join(s.DiagnosticDir, item.ID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("diagnostic_storage_failed")
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+		return fmt.Errorf("diagnostic_storage_failed")
+	}
+	return nil
+}
+
+func (s *Service) retainWorkflowFailure(item *domain.Consultation, err error) error {
+	var failure *coze.RunError
+	if errors.As(err, &failure) {
+		if e := s.diagnosticRecord(item, "coze-response.txt", []byte(failure.Detail)); e != nil {
+			return &coze.RunError{Code: failure.Code, Detail: failure.Detail + "\ndiagnostic_write_failed"}
+		}
+	}
+	return err
+}
 
 // Explicitly allowlisted local test account only; never exposes artifacts via API
 // or falls back to retaining all users' photos. Disabled unless both are set.

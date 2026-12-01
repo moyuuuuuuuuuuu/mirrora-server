@@ -1,0 +1,309 @@
+schema_version: 1.0.0
+name: mirror_preserved_lower_probe
+id: 7714209315700310035
+description: "官方Doubao-Seedream-4.0积分插件隔离排查：与原生图像节点对照，保留code/msg/log_id和全部实际输出；原确认底图、服装素材与照片位置参考不变。仅本地诊断，不用于正式业务，不放宽脸部、体型及姿态检查。"
+mode: workflow
+icon: plugin_icon/workflow.png
+nodes:
+    - id: "100001"
+      type: start
+      title: 开始
+      icon: https://lf3-static.bytednsdoc.com/obj/eden-cn/dvsmryvd_avi_dvsm/ljhwZthlaukjlkulzlp/icon/icon-Start-v2.jpg
+      description: "工作流的起始节点，用于设定启动工作流需要的信息"
+      position:
+        x: 0
+        y: 0
+      parameters:
+        node_outputs:
+            adult_confirmed:
+                type: boolean
+                required: true
+                value: null
+            garment_type:
+                type: string
+                required: true
+                value: null
+            garment_url:
+                type: image
+                required: true
+                value: null
+            identity_url:
+                type: string
+                required: true
+                value: null
+            photo_url:
+                type: image
+                required: true
+                value: null
+            preserved_lower:
+                type: image
+                required: false
+                value: null
+            pose_reference:
+                type: image
+                required: true
+                value: null
+            preferences:
+                type: string
+                required: true
+                value: null
+            presentation:
+                type: string
+                required: true
+                value: null
+    - id: "139095"
+      type: code
+      title: 准备原图与完整要求
+      description: 本地诊断适配节点
+      version: v2
+      position: {x: 350, y: 0}
+      parameters:
+        code: "async function main({params}: Args): Promise<Output> {\n if(params.adult_confirmed!==true) throw new Error('adult_confirmation_required');\n const references=[params.photo_url,params.garment_url,params.pose_reference];\n let material='';\n if(params.preserved_lower){references.push(params.preserved_lower);material=\"图4是当前裤装的独立衣物素材，只参考颜色、面料和款式，不参考轮廓比例或关节。本次非编辑裤装以图4为准，不是图1的旧裤子。移除上衣后新露出的裤腰和裤侧必须按图4补全，禁止露出图1旧裤子的配色。\";}\n return {prompt:\"编辑图1的衣服，保留本人脸、头部大小、身高体型、原站姿和头顶到鞋底构图。图3为原照片叠加蓝色位置标记，保留了原服装与肢体细节；只用于锁定原肩肘腕、髋膝踝位置，衣服适配原人体。长袖完整包住原手臂，袖筒留自然松量；不用衣物腰线重设关节。\"+material+params.preferences+'。只输出同构图写实照片，移除全部参考标记，不画文字或边框。',references};\n}"
+        language: 5
+        node_inputs:
+            - name: adult_confirmed
+              input:
+                type: boolean
+                value:
+                    path: adult_confirmed
+                    ref_node: "100001"
+            - name: preferences
+              input:
+                type: string
+                value:
+                    path: preferences
+                    ref_node: "100001"
+            - name: photo_url
+              input:
+                type: image
+                value:
+                    path: photo_url
+                    ref_node: "100001"
+            - name: garment_url
+              input:
+                type: image
+                value:
+                    path: garment_url
+                    ref_node: "100001"
+            - name: pose_reference
+              input:
+                type: image
+                value:
+                    path: pose_reference
+                    ref_node: "100001"
+            - name: preserved_lower
+              input:
+                type: image
+                value:
+                    path: preserved_lower
+                    ref_node: "100001"
+        node_outputs:
+            prompt:
+                type: string
+                value: null
+            references:
+                type: list
+                items:
+                    type: image
+                    value: null
+                value: null
+        settingOnError: {processType: 1, retryTimes: 0, timeoutMs: 60000}
+    - id: "157902"
+      type: plugin
+      title: generateImage
+      icon: https://lf3-static.bytednsdoc.com/obj/eden-cn/dvsmryvd_avi_dvsm/ljhwZthlaukjlkulzlp/icon/icon-Plugin-v2.jpg
+      description: "图像生成"
+      position: {x: 680, y: 0}
+      parameters:
+        apiParam:
+            - name: apiID
+              input:
+                type: string
+                value: "7548380026094387251"
+            - name: apiName
+              input:
+                type: string
+                value: "generateImage"
+            - name: pluginID
+              input:
+                type: string
+                value: "7548380026094370867"
+            - name: pluginName
+              input:
+                type: string
+                value: "Doubao-Seedream-4.0"
+            - name: pluginVersion
+              input:
+                type: string
+                value: ""
+            - name: tips
+              input:
+                type: string
+                value: ""
+            - name: outDocLink
+              input:
+                type: string
+                value: ""
+        node_inputs:
+            - name: prompt
+              input:
+                type: string
+                value:
+                    path: prompt
+                    ref_node: "139095"
+            - name: max_images
+              input:
+                type: integer
+                value: 1
+            - name: reference_images
+              input:
+                type: list
+                items: {type: image}
+                value:
+                    path: references
+                    ref_node: "139095"
+            - name: size
+              input:
+                type: string
+                value: "2K"
+            - name: watermark
+              input:
+                type: boolean
+                value: false
+        node_outputs:
+            code:
+                type: float
+                value: null
+            data:
+                type: list
+                items:
+                    type: image
+                    value: null
+                value: null
+            log_id:
+                type: string
+                value: null
+            msg:
+                type: string
+                value: null
+        settingOnError:
+            processType: 1
+            retryTimes: 0
+            timeoutMs: 600000
+    - id: "139096"
+      type: code
+      title: 保留真实错误与单张输出
+      description: 本地诊断适配节点
+      version: v2
+      position: {x: 1000, y: 0}
+      parameters:
+        code: "async function main({params}: Args): Promise<Output> {\n const items=Array.isArray(params.images)?params.images:[];\n const ok=params.provider_code===0 && items.length===1 && !!items[0];\n return {image:ok?items[0]:'',analysis:ok?'试衣效果仅供视觉参考，不代表实际尺码、面料垂坠或合身度。':'',generation_message:ok?'success':'generation failed: '+String(params.provider_code)+' '+String(params.provider_message),provider_code:params.provider_code,provider_message:params.provider_message||'',provider_log_id:params.provider_log_id||'',provider_output_json:JSON.stringify(items)};\n}"
+        language: 5
+        node_inputs:
+            - name: provider_code
+              input:
+                type: float
+                value:
+                    path: code
+                    ref_node: "157902"
+            - name: provider_message
+              input:
+                type: string
+                value:
+                    path: msg
+                    ref_node: "157902"
+            - name: provider_log_id
+              input:
+                type: string
+                value:
+                    path: log_id
+                    ref_node: "157902"
+            - name: images
+              input:
+                type: list
+                items: {type: image}
+                value:
+                    path: data
+                    ref_node: "157902"
+        node_outputs:
+            image:
+                type: image
+                value: null
+            analysis:
+                type: string
+                value: null
+            generation_message:
+                type: string
+                value: null
+            provider_message:
+                type: string
+                value: null
+            provider_log_id:
+                type: string
+                value: null
+            provider_output_json:
+                type: string
+                value: null
+            provider_code:
+                type: float
+                value: null
+        settingOnError: {processType: 1, retryTimes: 0, timeoutMs: 60000}
+    - id: "900001"
+      type: end
+      title: 结束
+      description: 返回图片与原始错误信息
+      position: {x: 1350, y: 0}
+      parameters:
+        node_inputs:
+            - name: image
+              input:
+                type: image
+                value:
+                    path: image
+                    ref_node: "139096"
+            - name: analysis
+              input:
+                type: string
+                value:
+                    path: analysis
+                    ref_node: "139096"
+            - name: generation_message
+              input:
+                type: string
+                value:
+                    path: generation_message
+                    ref_node: "139096"
+            - name: provider_message
+              input:
+                type: string
+                value:
+                    path: provider_message
+                    ref_node: "139096"
+            - name: provider_log_id
+              input:
+                type: string
+                value:
+                    path: provider_log_id
+                    ref_node: "139096"
+            - name: provider_output_json
+              input:
+                type: string
+                value:
+                    path: provider_output_json
+                    ref_node: "139096"
+            - name: provider_code
+              input:
+                type: float
+                value:
+                    path: provider_code
+                    ref_node: "139096"
+        terminatePlan: returnVariables
+edges:
+    - source_node: "100001"
+      target_node: "139095"
+    - source_node: "139095"
+      target_node: "157902"
+    - source_node: "157902"
+      target_node: "139096"
+    - source_node: "139096"
+      target_node: "900001"

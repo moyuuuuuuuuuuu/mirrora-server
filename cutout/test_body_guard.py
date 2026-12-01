@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from body_guard import compare,validate_landmarks,diagnostic_report,BodyGuard,BodyCheckFailure
+from body_guard import compare,compare_fixed_canvas,validate_landmarks,diagnostic_report,BodyGuard,BodyCheckFailure,fixed_pose_image
 import io,json
 from PIL import Image
 from types import SimpleNamespace
@@ -19,6 +19,60 @@ class BodyGeometryTest(unittest.TestCase):
     def test_head_body_ratio_drift_rejected(self):
         q=self.p.copy();q[2,0]-=3;q[5,0]+=3
         with self.assertRaisesRegex(ValueError,'body_proportions_changed'):compare(self.p,q)
+    def test_fixed_guide_does_not_recenter_scale_or_repose_source(self):
+        before=self.p.copy()
+        data=fixed_pose_image(self.p,(495,1484));im=Image.open(io.BytesIO(data))
+        self.assertEqual(im.size,(495,1484));rgb=np.array(im)
+        for i in (11,12,15,16,23,24,27,28):
+            x,y=self.p[i].astype(int)
+            np.testing.assert_array_equal(rgb[y,x],[45,105,130])
+        np.testing.assert_array_equal(self.p,before)
+    def test_fixed_guide_visible_outline_stays_at_original_pixels(self):
+        alpha=np.zeros((1484,495),np.uint8);alpha[20:720,60:260]=255
+        before=alpha.copy();points=self.p.copy()
+        rgb=np.array(Image.open(io.BytesIO(fixed_pose_image(self.p,(495,1484),alpha))))
+        np.testing.assert_array_equal(rgb[400,150],[170,176,180])
+        np.testing.assert_array_equal(rgb[400,300],[238,235,229])
+        for i in (11,12,15,16,23,24,27,28):
+            x,y=self.p[i].astype(int);np.testing.assert_array_equal(rgb[y,x],[45,105,130])
+        np.testing.assert_array_equal(alpha,before);np.testing.assert_array_equal(self.p,points)
+        for invalid in [np.full_like(alpha,255),np.zeros_like(alpha),alpha[:100]]:
+            with self.assertRaisesRegex(ValueError,'body_not_clear'):fixed_pose_image(self.p,(495,1484),invalid)
+    def test_fixed_canvas_rejects_uniform_scaling_that_generic_pose_normalizes_away(self):
+        q=self.p*1.081
+        compare(self.p,q)
+        with self.assertRaisesRegex(ValueError,'body_proportions_changed'):compare_fixed_canvas(self.p,q)
+    def test_photo_guide_keeps_face_and_photographic_detail_without_resampling(self):
+        rgba=np.zeros((750,350,4),np.uint8)
+        rgba[20:710,60:260]=[101,131,171,255]
+        rgba[400:410,150:160]=[43,74,115,255]
+        original=rgba.copy();points=self.p.copy()
+        rgb=np.array(Image.open(io.BytesIO(fixed_pose_image(self.p,(350,750),rgba[:,:,3],rgba))))
+        np.testing.assert_array_equal(rgb[400:410,150:160],rgba[400:410,150:160,:3])
+        # No synthetic head marker or line may overwrite the face reference.
+        np.testing.assert_array_equal(rgb[20:85,130:190],rgba[20:85,130:190,:3])
+        for i in (11,12,15,16,23,24,27,28):
+            x,y=self.p[i].astype(int);np.testing.assert_array_equal(rgb[y,x],[45,105,130])
+        np.testing.assert_array_equal(rgba,original);np.testing.assert_array_equal(self.p,points)
+    def test_fixed_canvas_rejects_translation_instead_of_recentering_it_away(self):
+        q=self.p+[21,0]
+        compare(self.p,q)
+        with self.assertRaisesRegex(ValueError,'body_pose_changed'):compare_fixed_canvas(self.p,q)
+    def test_fixed_canvas_checks_hip_and_shoulder_width_at_original_eight_percent_limit(self):
+        for pair in [(11,12),(23,24)]:
+            q=self.p.copy();mid=(q[pair[0]]+q[pair[1]])/2
+            q[list(pair)]=mid+(q[list(pair)]-mid)*1.081
+            with self.assertRaisesRegex(ValueError,'body_proportions_changed'):compare_fixed_canvas(self.p,q)
+    def test_fixed_canvas_checks_head_and_torso_separately(self):
+        q=self.p.copy();q[2,0]-=1.3;q[5,0]+=1.3
+        with self.assertRaisesRegex(ValueError,'body_proportions_changed'):compare_fixed_canvas(self.p,q)
+        q=self.p.copy();q[[23,24,25,26,27,28],1]+=17
+        with self.assertRaisesRegex(ValueError,'body_proportions_changed'):compare_fixed_canvas(self.p,q)
+    def test_fixed_canvas_does_not_multiply_torso_estimation_drift_into_unchanged_limbs(self):
+        # Translate the lower skeleton by 12px: torso +6%, individual projected
+        # lengths remain within the same 8% bound and displacement within .10.
+        q=self.p.copy();q[[23,24,25,26,27,28],1]+=12
+        compare_fixed_canvas(self.p,q)
     def test_unchanged_pixels_are_diagnostic_not_a_gate_bypass(self):
         q=self.p.copy();q[26,1]+=50
         image=np.full((750,350,4),255,np.uint8)
@@ -45,9 +99,42 @@ class BodyGeometryTest(unittest.TestCase):
         report=diagnostic_report(a,b,self.p,self.p)
         self.assertFalse(report['same_canvas'])
         self.assertTrue(all(v['source_patch_exact'] is None for v in report['joints']))
+    def test_upper_only_rejects_changed_lower_pixels_even_when_detector_misses_them(self):
+        source=np.zeros((750,350,4),np.uint8);source[100:700,100:220]=255
+        result=source.copy();result[650:700]=0
+        def png(a):
+            buf=io.BytesIO();Image.fromarray(a).save(buf,format='PNG');return buf.getvalue()
+        guard=BodyGuard.__new__(BodyGuard);guard.locate=lambda _:self.p.copy()
+        # Fixed landmarks simulate the demonstrated detector false negative.
+        guard.check(png(source),png(result))
+        with self.assertRaises(BodyCheckFailure) as caught:
+            guard.check(png(source),png(result),upper=True)
+        self.assertEqual(str(caught.exception),'body_pose_changed')
+        self.assertGreater(caught.exception.report['visible_geometry']['regions'][1]['rgba_changed_pixels'],0)
+        guard.check(png(source),png(source),upper=True)
     def test_subtle_hip_narrowing_rejected(self):
         q=self.p.copy();q[23,0]+=5;q[24,0]-=5
         with self.assertRaisesRegex(ValueError,'body_proportions_changed'):compare(self.p,q)
+    def test_previous_trousers_are_preserved_but_never_used_as_anatomy(self):
+        source=np.full((750,350,4),255,np.uint8)
+        previous=source.copy();previous[400:700,:,:3]=[30,60,90]
+        result=previous.copy();result[110:280,110:210,:3]=[180,120,80]
+        def png(image):
+            buf=io.BytesIO();Image.fromarray(image).save(buf,format='PNG');return buf.getvalue()
+        base,old,new=map(png,[source,previous,result])
+        guard=BodyGuard.__new__(BodyGuard)
+        def locate(data):
+            if data==old:raise AssertionError('previous look used as anatomy')
+            return self.p.copy()
+        guard.locate=locate
+        guard.check(base,new,upper=True,preserved=old)
+        with self.assertRaises(BodyCheckFailure):guard.check(base,new,upper=True)
+        drift=result.copy();drift[650]=0
+        with self.assertRaises(BodyCheckFailure):guard.check(base,png(drift),upper=True,preserved=old)
+        distorted=self.p.copy();distorted[11,0]-=20
+        guard.locate=lambda data:self.p.copy() if data==base else distorted
+        with self.assertRaisesRegex(BodyCheckFailure,'body_proportions_changed'):
+            guard.check(base,new,upper=True,preserved=old)
     def test_translation_and_uniform_scale_allowed(self):
         compare(self.p,self.p*1.3+40)
     def test_leg_stretch_rejected(self):

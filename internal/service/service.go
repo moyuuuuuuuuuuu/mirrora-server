@@ -19,21 +19,23 @@ import (
 )
 
 type Service struct {
-	DiagnosticDir    string
-	DiagnosticUserID int64
-	FixedWorkflow    string
-	IdentityModules  map[string]bool
-	PersonCutout     images.Processor
-	FaceGuard        *images.FaceGuard
-	BodyGuard        *images.BodyGuard
-	repo             *database.Store
-	workflows        map[string]string
-	coze             coze.Client
-	store            storage.Store
-	resultPrefix     string
-	Limits           database.ConsultationLimits
-	start            sync.Once
-	workers          sync.WaitGroup
+	DiagnosticDir     string
+	DiagnosticUserID  int64
+	FixedWorkflow     string
+	FixedBodyWorkflow string
+	NativeFixedFiles  bool
+	IdentityModules   map[string]bool
+	PersonCutout      images.Processor
+	FaceGuard         *images.FaceGuard
+	BodyGuard         *images.BodyGuard
+	repo              *database.Store
+	workflows         map[string]string
+	coze              coze.Client
+	store             storage.Store
+	resultPrefix      string
+	Limits            database.ConsultationLimits
+	start             sync.Once
+	workers           sync.WaitGroup
 }
 
 func New(repo *database.Store, workflows map[string]string, c coze.Client, s storage.Store, resultPrefix string) *Service {

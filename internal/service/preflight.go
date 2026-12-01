@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -127,6 +129,7 @@ func (s *Service) executeWorkflow(ctx context.Context, item *domain.Consultation
 	if item.Module == "tryon" || s.fixedBase(item) {
 		resources = append(resources, &inputs.GarmentURL)
 	}
+	staged := map[string]string{}
 	for i, value := range resources {
 		source, err := *value, error(nil)
 		if i != 0 {
@@ -134,6 +137,14 @@ func (s *Service) executeWorkflow(ctx context.Context, item *domain.Consultation
 		}
 		if err != nil {
 			return coze.Result{}, invalidInput("invalid_asset_owner")
+		}
+		if s.NativeFixedFiles && s.fixedBase(item) {
+			input, e := s.nativeWorkflowResource(ctx, item, source, i, staged)
+			if e != nil {
+				return coze.Result{}, s.retainWorkflowFailure(item, e)
+			}
+			*value = input
+			continue
 		}
 		signed, err := store.Sign(ctx, source, 15*time.Minute)
 		if err != nil {
@@ -145,6 +156,26 @@ func (s *Service) executeWorkflow(ctx context.Context, item *domain.Consultation
 	if s.fixedBase(item) {
 		params = fixedParameters(&inputs, identityURL)
 	}
+	if s.fixedBodyWorkflow(item) {
+		params = fixedBodyParameters(&inputs, identityURL)
+		reference, err := s.fixedPoseReference(ctx, item)
+		if err != nil {
+			return coze.Result{}, s.retainWorkflowFailure(item, err)
+		}
+		params["pose_reference"] = reference
+		lower, err := s.preservedLowerReference(ctx, item)
+		if err != nil {
+			return coze.Result{}, s.retainWorkflowFailure(item, err)
+		}
+		if lower != "" {
+			params["preserved_lower"] = lower
+			preferences, ok := params["preferences"].(string)
+			if !ok {
+				return coze.Result{}, s.retainWorkflowFailure(item, invalidInput("invalid_studio_state"))
+			}
+			params["preferences"] = preferences + "\n" + lowerPlateOcclusionHint
+		}
+	}
 	if item.Module == "pose" {
 		reference, err := s.poseReference(ctx, item)
 		if err != nil {
@@ -152,5 +183,43 @@ func (s *Service) executeWorkflow(ctx context.Context, item *domain.Consultation
 		}
 		params["pose_reference"] = reference
 	}
-	return s.coze.Run(ctx, s.workflowID(item), params)
+	if s.fixedBase(item) {
+		evidence, err := json.Marshal(map[string]any{"workflow_id": s.workflowID(item), "module": item.Module, "base_id": item.Studio.BaseID, "parent_id": item.ParentConsultationID, "parameters": params})
+		if err != nil {
+			return coze.Result{}, invalidInput("invalid_studio_state")
+		}
+		if err = s.diagnosticRecord(item, "workflow-input.json", evidence); err != nil {
+			return coze.Result{}, err
+		}
+	}
+	result, err := s.coze.Run(ctx, s.workflowID(item), params)
+	if result.RawResponse != "" {
+		if e := s.diagnosticRecord(item, "coze-response.json", []byte(result.RawResponse)); e != nil {
+			return coze.Result{}, e
+		}
+	}
+	return result, s.retainWorkflowFailure(item, err)
+}
+
+func (s *Service) nativeWorkflowResource(ctx context.Context, item *domain.Consultation, source string, index int, staged map[string]string) (string, error) {
+	if input, ok := staged[source]; ok {
+		return input, nil
+	}
+	data, err := storage.ReadPrivate(ctx, s.store, source)
+	if err != nil {
+		return "", invalidInput("asset_unavailable")
+	}
+	if _, err = s.diagnosticStage(item, fmt.Sprintf("input-%d", index), func(_ context.Context, b []byte) ([]byte, error) { return b, nil })(ctx, data); err != nil {
+		return "", invalidInput(err.Error())
+	}
+	file, err := s.coze.UploadImage(ctx, data)
+	if err != nil {
+		return "", err
+	}
+	if err = s.diagnosticRecord(item, fmt.Sprintf("upload-%d.txt", index), []byte(file.Diagnostic)); err != nil {
+		return "", invalidInput(err.Error())
+	}
+	input := coze.FileInput(file.ID)
+	staged[source] = input
+	return input, nil
 }

@@ -1,5 +1,69 @@
 # Coze workflow registry
 
+## 2026-12-01 current local acceptance status
+
+Latest local candidate: `mirror_lower_canvas_probe`, workflow
+`7714252002695381034`, published v0.0.1, source
+[preserved-lower-canvas-probe](workflows/preserved-lower-canvas-probe/MANIFEST.yml).
+Optional Image `preserved_lower` now retains the parent's original canvas and
+visible trouser position through `/face/garment-lower-plate`. It contains only
+actual visible fabric, no face/upper layer or inferred body. The first person
+and third original-pose reference remain immutable. Pair this with the new API
+and cutout; do not send a cropped material to this new positioning contract.
+Final local live regression is tracked in the
+[acceptance report](garment-final-acceptance-2026-12-01.md); production is unchanged.
+
+Earlier cropped-material configuration: `mirror_preserved_lower_probe`, workflow
+`7714232457607987200`, published v0.0.1. Importable source is in
+[preserved-lower-probe](workflows/preserved-lower-probe/MANIFEST.yml).
+It uses Coze's official credit-billed Doubao-Seedream-4.0 plugin, not an external
+provider account. Required references remain Image `photo_url`, `garment_url`,
+`pose_reference`. Optional Image `preserved_lower` supplies the current trousers'
+material only after a successful full-outfit ancestor. The immutable photo and
+original-position photographic guide still supply identity/body/pose. Missing
+optional material keeps the three-reference order; it does not use a model fallback.
+
+The result adapter requires provider code zero and exactly one nonempty image.
+Provider code/message/log_id/data are retained; no retries or image selection.
+The earlier official three-reference wrapper is `7714216281050660898` v0.0.1.
+See [official plugin diagnostics](official-plugin-2026-12-01.md),
+[fixed detector and true runs](rtmpose-2026-12-01.md), and
+[local composite and memory evidence](local-composite-2026-12-01.md).
+
+API/cutout/workflow must be updated together: the new API uploads the optional
+in-place lower plate using `/face/garment-lower-plate` and conditionally explains
+that transparent holes are old upper-garment occlusions, not trouser design.
+Every image uses RTMPose body coordinates, dedicated FaceLandmarker eye centers,
+and independent MediaPipe Heavy eligibility. No per-image model/view selection
+or source-point substitution; acceptance functions and limits remain unchanged.
+Production configuration has not been switched. Earlier cropped-material
+workflows below are retained experiments, not the current positioning contract.
+
+### Earlier local experiments (retained history)
+
+The dated entries below are historical contracts, not proof that their image
+models still run. Current local testing uses built-in Seedream 4.0 / 2K:
+
+- Native Image/file_id inputs: `mirror_native_file_probe`, workflow
+  `7714173080424038409`, published v0.0.1.
+- Clothing-only original-coordinate pose conditioning:
+  `mirror_fixed_pose_tryon`, workflow `7714185098984374322`, v0.0.3.
+  It adds required Image `pose_reference` to the native person/garment contract;
+  The third reference preserves the immutable base's photographic detail with
+  original-position joint marks (v0.0.1 skeleton, v0.0.2 gray outline are historical).
+  The API uses `/body/fixed-guide`, never the reposing `/body/guide` endpoint.
+
+These workflows are local acceptance copies. Production configuration and the
+original published workflow have not been switched. One recent upper-body
+batch returned three images and passed unchanged face/lower/body checks. The
+next batch after the narrow-gap matte fix stopped at its first Coze Biz error
+without an image. Edge QA and full-outfit body consistency remain unresolved. Do not treat this
+as release approval. See [live evidence and remaining issues](native-files-2026-12-01.md)
+and [deployment/rollback requirements](garment-release-and-rollback.md).
+The latest Heavy detector trial still falsely rejects an unchanged lower leg;
+the fresh two-round sequence stopped at that failure. See
+[model evidence and photographic-reference experiment](pose-heavy-2026-12-01.md).
+
 ## Face-region protection for clothing and accessories (2026-11-14)
 
 `outfit`, `tryon`, and `accessories` now apply a deterministic server-side

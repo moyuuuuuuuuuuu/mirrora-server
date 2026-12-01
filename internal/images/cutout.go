@@ -47,6 +47,9 @@ func Cutout(endpoint string) Processor {
 			return nil, fmt.Errorf("person_cutout_unavailable")
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			return nil, fmt.Errorf("person_cutout_unavailable")
+		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("person_cutout_failed")
 		}

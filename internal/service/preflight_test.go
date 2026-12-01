@@ -34,6 +34,7 @@ func (f workflowTransport) RoundTrip(r *http.Request) (*http.Response, error) { 
 
 func TestFirstGenerationSignsOriginalAsIdentity(t *testing.T) {
 	s, item, _ := preflightFixture(t, "outfit", 1, 1)
+	s.NativeFixedFiles = true // Legacy workflows still receive signed URL inputs.
 	s.IdentityModules = map[string]bool{"outfit": true}
 	s.coze.HTTP = &http.Client{Transport: workflowTransport(func(r *http.Request) (*http.Response, error) {
 		var request struct {

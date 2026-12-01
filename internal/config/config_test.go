@@ -2,6 +2,48 @@ package config
 
 import "testing"
 
+func TestFixedBodyWorkflowRequiresNativeMode(t *testing.T) {
+	t.Setenv("STORAGE_DRIVER", "local")
+	t.Setenv("DATABASE_DSN", "fixture")
+	t.Setenv("COZE_FIXED_BODY_WORKFLOW_ID", "pose-conditioned")
+	t.Setenv("COZE_FIXED_BASE_NATIVE_FILES", "false")
+	if _, err := Load(); err == nil {
+		t.Fatal("body workflow accepted without native image contract")
+	}
+	t.Setenv("COZE_FIXED_BASE_NATIVE_FILES", "true")
+	t.Setenv("COZE_FIXED_BASE_WORKFLOW_ID", "fixed")
+	t.Setenv("COZE_API_TOKEN", "fixture")
+	c, err := Load()
+	if err != nil || c.CozeFixedBodyWorkflow != "pose-conditioned" {
+		t.Fatal(c.CozeFixedBodyWorkflow, err)
+	}
+}
+
+func TestNativeFileModeRequiresExplicitMatchingWorkflow(t *testing.T) {
+	t.Setenv("STORAGE_DRIVER", "local")
+	t.Setenv("DATABASE_DSN", "fixture")
+	t.Setenv("COZE_FIXED_BASE_NATIVE_FILES", "invalid")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid native mode accepted")
+	}
+	t.Setenv("COZE_FIXED_BASE_NATIVE_FILES", "true")
+	t.Setenv("COZE_FIXED_BASE_WORKFLOW_ID", "")
+	t.Setenv("COZE_API_TOKEN", "fixture")
+	if _, err := Load(); err == nil {
+		t.Fatal("native mode without workflow accepted")
+	}
+	t.Setenv("COZE_FIXED_BASE_WORKFLOW_ID", "native-fixture")
+	c, err := Load()
+	if err != nil || !c.CozeFixedBaseNativeFiles {
+		t.Fatal(err)
+	}
+	t.Setenv("COZE_FIXED_BASE_NATIVE_FILES", "")
+	c, err = Load()
+	if err != nil || c.CozeFixedBaseNativeFiles {
+		t.Fatal("legacy default changed", err)
+	}
+}
+
 func TestIdentityWorkflowsOverrideOnlySupportedModules(t *testing.T) {
 	t.Setenv("STORAGE_DRIVER", "local")
 	t.Setenv("DATABASE_DSN", "fixture")

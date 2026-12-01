@@ -68,6 +68,8 @@ func main() {
 	svc.Limits = c.ConsultationLimits
 	svc.IdentityModules = c.IdentityModules
 	svc.FixedWorkflow = strings.TrimSpace(os.Getenv("COZE_FIXED_BASE_WORKFLOW_ID"))
+	svc.NativeFixedFiles = c.CozeFixedBaseNativeFiles
+	svc.FixedBodyWorkflow = c.CozeFixedBodyWorkflow
 	svc.DiagnosticDir = strings.TrimSpace(os.Getenv("GENERATION_DIAGNOSTIC_DIR"))
 	fmt.Sscan(os.Getenv("GENERATION_DIAGNOSTIC_USER_ID"), &svc.DiagnosticUserID)
 	personCutout := images.Cutout(os.Getenv("CUTOUT_URL"))

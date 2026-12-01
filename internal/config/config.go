@@ -18,6 +18,8 @@ type Config struct {
 	BOSPublicBaseURL                                    string
 	BOSAvatarPrefix, BOSUploadPrefix, BOSResultPrefix   string
 	CozeToken                                           string
+	CozeFixedBaseNativeFiles                            bool
+	CozeFixedBodyWorkflow                               string
 	SMTPHost, SMTPPort, SMTPUsername, SMTPPassword      string
 	SMTPFrom                                            string
 	WorkflowIDs                                         map[string]string
@@ -54,6 +56,20 @@ func Load() (Config, error) {
 		}
 	}
 	c.IdentityModules = map[string]bool{}
+	if raw := os.Getenv("COZE_FIXED_BASE_NATIVE_FILES"); raw != "" {
+		var err error
+		c.CozeFixedBaseNativeFiles, err = strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("COZE_FIXED_BASE_NATIVE_FILES must be a boolean")
+		}
+	}
+	if c.CozeFixedBaseNativeFiles && (strings.TrimSpace(os.Getenv("COZE_FIXED_BASE_WORKFLOW_ID")) == "" || c.CozeToken == "") {
+		return Config{}, fmt.Errorf("native Coze files require COZE_FIXED_BASE_WORKFLOW_ID and COZE_API_TOKEN")
+	}
+	c.CozeFixedBodyWorkflow = strings.TrimSpace(os.Getenv("COZE_FIXED_BODY_WORKFLOW_ID"))
+	if c.CozeFixedBodyWorkflow != "" && !c.CozeFixedBaseNativeFiles {
+		return Config{}, fmt.Errorf("COZE_FIXED_BODY_WORKFLOW_ID requires native fixed-base files")
+	}
 	c.WorkflowIDs["pose"] = strings.TrimSpace(os.Getenv("COZE_POSE_WORKFLOW_ID"))
 	if editor := strings.TrimSpace(os.Getenv("COZE_IDENTITY_EDITOR_WORKFLOW_ID")); editor != "" {
 		for _, module := range []string{"hair", "makeup", "outfit", "accessories"} {

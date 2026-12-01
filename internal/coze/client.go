@@ -23,12 +23,15 @@ type Client struct {
 const MaxResourceBytes int64 = 5 << 20
 
 var missingPhoto = regexp.MustCompile(`(?:未(?:接收|收|获取)到|没有收到)(?:您|你)?(?:上传)?(?:的)?(?:待分析)?(?:实拍)?(?:照片|图片)`)
+var generationFailure = regexp.MustCompile(`(?i)\b(?:error|failed|failure)\b|失败|错误`)
 
 type Result struct {
 	Analysis  string
 	Image     string
 	ExecuteID string
 	DebugURL  string
+	// Kept only by the explicit local diagnostic allowlist, never an API field.
+	RawResponse string `json:"-"`
 }
 
 type RunError struct {
@@ -51,7 +54,7 @@ func responseDetail(status int, contentType string, raw []byte) string {
 	return fmt.Sprintf("status=%d\ncontent_type=%s\nbody=%s", status, contentType, body)
 }
 
-func (c Client) Run(ctx context.Context, workflowID string, params map[string]any) (Result, error) {
+func (c Client) Run(ctx context.Context, workflowID string, params map[string]any) (result Result, runErr error) {
 	if c.Token == "" || workflowID == "" {
 		return Result{}, fmt.Errorf("workflow_not_configured")
 	}
@@ -72,6 +75,9 @@ func (c Client) Run(ctx context.Context, workflowID string, params map[string]an
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	// Retain the actual response on both successful and failed runs. Provider
+	// code/msg/log_id would otherwise disappear when extracting the image URL.
+	defer func() { result.RawResponse = string(raw) }()
 	if err != nil {
 		return Result{}, err
 	}
@@ -96,9 +102,10 @@ func (c Client) Run(ctx context.Context, workflowID string, params map[string]an
 		return Result{}, &RunError{Code: fmt.Sprintf("coze_api_%d", envelope.Code), Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
 	var data struct {
-		Analysis string `json:"analysis"`
-		Image    string `json:"image"`
-		Data     string `json:"data"`
+		Analysis          string `json:"analysis"`
+		Image             string `json:"image"`
+		Data              string `json:"data"`
+		GenerationMessage string `json:"generation_message"`
 	}
 	if err = json.Unmarshal(envelope.Data, &data); err != nil {
 		var encoded string
@@ -111,6 +118,12 @@ func (c Client) Run(ctx context.Context, workflowID string, params map[string]an
 	}
 	if data.Image == "" {
 		data.Image = data.Data
+	}
+	// A workflow can report code=0 while the image node returns data=null and
+	// msg="Biz error". Keep the provider response for diagnosis and never let
+	// an independent static analysis or image branch disguise that failure.
+	if generationFailure.MatchString(data.GenerationMessage) {
+		return Result{}, &RunError{Code: "coze_generation_failed", Detail: responseDetail(resp.StatusCode, resp.Header.Get("Content-Type"), raw)}
 	}
 	data.Analysis = strings.TrimSpace(data.Analysis)
 	if data.Analysis == "" {

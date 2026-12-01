@@ -1,6 +1,7 @@
 package coze
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -52,6 +53,13 @@ func TestRunValidatesWorkflowOutput(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
 			})}}
 			result, err := client.Run(context.Background(), "hair-workflow", map[string]any{"include_beauty": false})
+			if result.RawResponse != string(raw) {
+				t.Fatal("original provider response lost")
+			}
+			serialized, marshalErr := json.Marshal(result)
+			if marshalErr != nil || bytes.Contains(serialized, []byte("RawResponse")) {
+				t.Fatal("private provider response exposed in serialized result", marshalErr)
+			}
 			if tc.wantError != "" {
 				if err == nil || err.Error() != tc.wantError {
 					t.Fatalf("want %s, got %v", tc.wantError, err)
@@ -78,5 +86,41 @@ func TestRunSupportsLegacyDataImage(t *testing.T) {
 	r, err := client.Run(context.Background(), "workflow", nil)
 	if err != nil || r.Image != "https://images.test/legacy.png" {
 		t.Fatalf("legacy output failed: %v", err)
+	}
+}
+
+func TestRunPreservesImageNodeFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, message, image, want string
+		encoded                    bool
+	}{
+		{"business failure", "Biz error", "", "coze_generation_failed", false},
+		{"encoded business failure", "Biz error", "", "coze_generation_failed", true},
+		{"contradictory image", "generation failed", "https://images.test/result.png", "coze_generation_failed", false},
+		{"success without image", "success", "", "coze_image_missing", false},
+		{"success", "success", "https://images.test/result.png", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := any(map[string]string{"analysis": "试衣效果仅供视觉参考", "image": tc.image, "generation_message": tc.message})
+			if tc.encoded {
+				b, _ := json.Marshal(data)
+				data = string(b)
+			}
+			raw, _ := json.Marshal(map[string]any{"code": 0, "data": data, "execute_id": "node-failure-trace"})
+			client := Client{Token: "test", HTTP: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(raw))}, nil
+			})}}
+			_, err := client.Run(context.Background(), "workflow", nil)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			e, ok := err.(*RunError)
+			if !ok || e.Code != tc.want || !strings.Contains(e.Detail, "node-failure-trace") || !strings.Contains(e.Detail, tc.message) {
+				t.Fatalf("lost node failure or raw evidence: %v", err)
+			}
+		})
 	}
 }

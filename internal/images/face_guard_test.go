@@ -81,3 +81,76 @@ func TestGarmentGuardKeepsOriginalBaseSeparateFromPreviousResult(t *testing.T) {
 		t.Fatal("missing immutable base reached processor")
 	}
 }
+
+func TestGarmentUnderlayerProtocolKeepsFourImageRoles(t *testing.T) {
+	var output bytes.Buffer
+	png.Encode(&output, image.NewNRGBA(image.Rect(0, 0, 4, 4)))
+	images := [][]byte{[]byte("previous"), []byte("body-base"), []byte("trouser-plate"), []byte("new-result")}
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		data, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/face/garment-upper-plate" || len(data) < 12 {
+			t.Error("wrong four-image route")
+			w.WriteHeader(400)
+			return
+		}
+		offset := 12
+		for i, image := range images {
+			n := len(image)
+			if i < 3 && int(binary.BigEndian.Uint32(data[i*4:i*4+4])) != n {
+				t.Error("wrong image size")
+			}
+			if len(data) < offset+n || !bytes.Equal(data[offset:offset+n], image) {
+				t.Error("swapped image roles")
+				return
+			}
+			offset += n
+		}
+		w.Write(output.Bytes())
+	}))
+	defer server.Close()
+	g := FaceGuard{Endpoint: server.URL}
+	if _, err := g.GarmentUpperWithUnderlayer(t.Context(), images[0], images[1], images[2], images[3]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.GarmentUpperWithUnderlayer(t.Context(), images[0], images[1], nil, images[3]); err == nil || calls != 1 {
+		t.Fatal("missing plate submitted")
+	}
+}
+
+func TestFullGarmentProtocolKeepsStylingAndImmutableReferenceSeparate(t *testing.T) {
+	var output bytes.Buffer
+	png.Encode(&output, image.NewNRGBA(image.Rect(0, 0, 4, 4)))
+	roles := [][]byte{[]byte("successful-parent"), []byte("confirmed-base"), []byte("new-generation")}
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		data, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/face/garment-full-base" || len(data) < 8 {
+			t.Error("wrong full garment route")
+			w.WriteHeader(400)
+			return
+		}
+		offset := 8
+		for i, role := range roles {
+			if i < 2 && int(binary.BigEndian.Uint32(data[i*4:i*4+4])) != len(role) {
+				t.Error("wrong role length")
+			}
+			if len(data) < offset+len(role) || !bytes.Equal(data[offset:offset+len(role)], role) {
+				t.Error("swapped source, anatomy or generation")
+				return
+			}
+			offset += len(role)
+		}
+		w.Write(output.Bytes())
+	}))
+	defer server.Close()
+	g := FaceGuard{Endpoint: server.URL}
+	if _, err := g.GarmentFullFromBase(t.Context(), roles[0], roles[1], roles[2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.GarmentFullFromBase(t.Context(), roles[0], nil, roles[2]); err == nil || calls != 1 {
+		t.Fatal("missing immutable reference accepted")
+	}
+}
