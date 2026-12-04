@@ -4,7 +4,7 @@ import {pathToFileURL} from 'node:url';
 
 export function networkEnvironment(config, workspace) {
   if (config.network !== '154a350c86e6dc8f' || config.gateway !== '10.171.27.10') throw new Error('Unexpected deployment network');
-  const projects = {tooldeck: ['f5c3b41c1d', '10.171.27.20'], mirrora: ['30d5071d32', '10.171.27.21'], 'turtle-soup': ['4044ef4ee1', '10.171.27.22'], 'xiaomi-note': ['395bab51ee', '10.171.27.23']};
+  const projects = {tooldeck: ['f5c3b41c1d', '10.171.27.20'], mirrora: ['30d5071d32', '10.171.27.21'], 'turtle-soup': ['4044ef4ee1', '10.171.27.22'], 'xiaomi-note': ['395bab51ee', '10.171.27.23'], drawing: ['a2b0a4d9e0', '10.171.27.24']};
   const expected = projects[config.stack];
   if (!expected || config.node !== expected[0] || config.address !== expected[1]) throw new Error('Unexpected project network identity');
   if (!/^ghcr\.io\/moyuuuuuuuuuuu\/komodo-zerotier-gateway@sha256:[0-9a-f]{64}$/.test(config.image)) throw new Error('Pin the reviewed network client image');

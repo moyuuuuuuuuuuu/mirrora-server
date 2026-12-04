@@ -13,9 +13,9 @@ await Promise.all(blockedPorts.map(port => new Promise((resolve,reject) => {
 })));
 const deniedPath=await fetch(`${process.env.KOMODO_URL}/read/ListServers`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',redirect:'error',signal:AbortSignal.timeout(15000)});
 if(deniedPath.status !== 404) throw new Error('Gateway permits an unexpected API path');
-for (const other of ['tooldeck','mirrora','turtle-soup','xiaomi-note'].filter(name=>name!==config.stack)) {
+for (const other of ['tooldeck','mirrora','turtle-soup','xiaomi-note','drawing'].filter(name=>name!==config.stack)) {
   const response=await fetch(`${process.env.KOMODO_URL}/read/GetStack`,{method:'POST',headers:{'Content-Type':'application/json','X-Api-Key':process.env.KOMODO_API_KEY,'X-Api-Secret':process.env.KOMODO_API_SECRET},body:JSON.stringify({stack:other}),redirect:'error',signal:AbortSignal.timeout(15000)});
   const body=await response.json();
   if(response.ok || typeof body.error!=='string' || !body.error.includes('User does not have required permissions')) throw new Error('Cross-project access was not denied as expected');
 }
-console.log('Verified gateway TLS, blocked management ports, API path restrictions and denial of the other three projects');
+console.log('Verified gateway TLS, blocked management ports, API path restrictions and denial of the other projects');
