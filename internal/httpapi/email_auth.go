@@ -16,11 +16,13 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 	"mirror/server/internal/database"
+	"mirror/server/internal/mailgateway"
 )
 
 type EmailAuth struct {
 	Repo                                 *database.Store
 	Host, Port, Username, Password, From string
+	Gateway                              *mailgateway.Client
 }
 
 func NewEmailAuth(repo *database.Store, host, port, username, password, from string) *EmailAuth {
@@ -38,7 +40,7 @@ func normalizeEmail(value string) (string, error) {
 	return value, nil
 }
 func (a *EmailAuth) Send(ctx context.Context, email, ip string) error {
-	if a.Host == "" || a.Port == "" || a.Username == "" || a.Password == "" || a.From == "" {
+	if a.Gateway == nil && (a.Host == "" || a.Port == "" || a.Username == "" || a.Password == "" || a.From == "") {
 		return fmt.Errorf("email_auth_not_configured")
 	}
 	email, err := normalizeEmail(email)
@@ -55,9 +57,16 @@ func (a *EmailAuth) Send(ctx context.Context, email, ip string) error {
 	if err = a.Repo.SaveEmailCode(ctx, email, hash, now.Add(10*time.Minute), now, ip); err != nil {
 		return err
 	}
-	body := []byte("From: " + a.From + "\r\nTo: " + email + "\r\nSubject: Mirror verification code\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nYour verification code is " + code + ". It expires in 10 minutes.\r\n")
-	if err = a.sendMail(ctx, email, body); err != nil {
-		log.Printf("SMTP send failed: %v", err)
+	subject := "Mirror verification code"
+	text := "Your verification code is " + code + ". It expires in 10 minutes.\r\n"
+	if a.Gateway != nil {
+		err = a.Gateway.Send(ctx, email, subject, text, "")
+	} else {
+		body := []byte("From: " + a.From + "\r\nTo: " + email + "\r\nSubject: " + subject + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + text)
+		err = a.sendMail(ctx, email, body)
+	}
+	if err != nil {
+		log.Printf("Email send failed: %v", err)
 		a.Repo.DeleteEmailCode(ctx, email)
 		return fmt.Errorf("email_send_failed")
 	}

@@ -1,6 +1,23 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestMailGatewayConfigurationIsValidatedWithoutSMTP(t *testing.T) {
+	t.Setenv("DATABASE_DSN", "fixture")
+	t.Setenv("STORAGE_DRIVER", "local")
+	t.Setenv("MAIL_GATEWAY_URL", "https://mail.example.test/v1/send")
+	t.Setenv("MAIL_PROJECT_TOKEN", strings.Repeat("a", 43))
+	if _, err := Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MAIL_PROJECT_TOKEN", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("incomplete mail gateway configuration accepted")
+	}
+}
 
 func TestFixedBodyWorkflowRequiresNativeMode(t *testing.T) {
 	t.Setenv("STORAGE_DRIVER", "local")

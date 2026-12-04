@@ -20,6 +20,7 @@ import (
 	"mirror/server/internal/database"
 	"mirror/server/internal/httpapi"
 	"mirror/server/internal/images"
+	"mirror/server/internal/mailgateway"
 	"mirror/server/internal/service"
 	"mirror/server/internal/storage"
 )
@@ -81,7 +82,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	svc.Start(ctx)
-	api := &httpapi.API{PersonCutout: personCutout, Service: svc, Store: store, AvatarPrefix: c.BOSAvatarPrefix, UploadPrefix: c.BOSUploadPrefix, MaxUpload: c.MaxUploadBytes, TrustedProxies: c.TrustedProxies, LocalDir: localDir, Origins: origins, EmailAuth: httpapi.NewEmailAuth(repo, c.SMTPHost, c.SMTPPort, c.SMTPUsername, c.SMTPPassword, c.SMTPFrom)}
+	emailAuth := httpapi.NewEmailAuth(repo, c.SMTPHost, c.SMTPPort, c.SMTPUsername, c.SMTPPassword, c.SMTPFrom)
+	if c.MailGatewayURL != "" {
+		emailAuth.Gateway = &mailgateway.Client{Endpoint: c.MailGatewayURL, Token: c.MailProjectToken}
+	}
+	api := &httpapi.API{PersonCutout: personCutout, Service: svc, Store: store, AvatarPrefix: c.BOSAvatarPrefix, UploadPrefix: c.BOSUploadPrefix, MaxUpload: c.MaxUploadBytes, TrustedProxies: c.TrustedProxies, LocalDir: localDir, Origins: origins, EmailAuth: emailAuth}
 	srv := &http.Server{Addr: c.Addr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 10 * time.Minute, IdleTimeout: 60 * time.Second}
 	log.Printf("mirror api listening on %s", c.Addr)
 	go func() {
