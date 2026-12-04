@@ -28,15 +28,21 @@ case "${1:-}" in
     done
     [[ "$ready" == true ]] || { echo 'ZeroTier node is not authorized at its expected address' >&2; exit 1; }
     ip -4 route get "$ZT_GATEWAY_IP" | grep -Eq ' dev zt[a-z0-9]+ ' || { echo 'Komodo route does not use ZeroTier' >&2; exit 1; }
+    echo "Authorized project network node $ZT_NODE_ID at $ZT_CLIENT_IP; checking private TLS gateway"
     ready=false
-    for attempt in $(seq 1 24); do
+    for attempt in $(seq 1 60); do
       if code=$(curl --noproxy '*' --silent --output /dev/null --cacert "$GITHUB_WORKSPACE/.github/komodo/deployment-ca.crt" --max-time 5 --request POST --header 'Content-Type: application/json' --data '{}' --write-out '%{http_code}' "https://$ZT_GATEWAY_IP:9443/read/GetVersion") && [[ "$code" == 401 ]]; then
         ready=true
         break
       fi
       sleep 2
     done
-    [[ "$ready" == true ]] || { echo 'Komodo private TLS gateway is not ready' >&2; exit 1; }
+    if [[ "$ready" != true ]]; then
+      docker exec "$container" zerotier-cli listpeers
+      curl --noproxy '*' --silent --show-error --output /dev/null --cacert "$GITHUB_WORKSPACE/.github/komodo/deployment-ca.crt" --connect-timeout 5 --max-time 10 --request POST --header 'Content-Type: application/json' --data '{}' --write-out 'Gateway HTTP=%{http_code}\n' "https://$ZT_GATEWAY_IP:9443/read/GetVersion" || true
+      echo 'Komodo private TLS gateway is not ready' >&2
+      exit 1
+    fi
     echo 'Project ZeroTier connection ready; no Central management token used'
     ;;
   down)
