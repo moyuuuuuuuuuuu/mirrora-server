@@ -45,10 +45,14 @@ export function validateIntegration(stack, config) {
 
 export async function api(request, payload, {base, key, secret, fetcher = fetch}) {
   const response = await fetcher(`${base}/${request}`, {
-    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Api-Key': key, 'X-Api-Secret': secret},
+    method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'Komodo-Release-Client/1.0', 'X-Api-Key': key, 'X-Api-Secret': secret},
     body: JSON.stringify(payload), redirect: 'error', signal: AbortSignal.timeout(45000),
   });
-  const body = await response.json();
+  let body;
+  try {body = await response.json();} catch {
+    const challenge = response.headers?.get('cf-mitigated') === 'challenge' ? '; Cloudflare challenge' : '';
+    throw new Error(`Komodo ${request} returned non-JSON (HTTP ${response.status}${challenge}); check the public API route`);
+  }
   // Never print API bodies: Stack configuration and command logs may contain secrets.
   if (!response.ok || body.error) throw new Error(`Komodo ${request} failed (HTTP ${response.status}); inspect Komodo directly`);
   return body;

@@ -40,6 +40,9 @@ test('rejects incomplete, duplicate, mutable or foreign image bundles', () => {
 test('server errors do not expose bodies or credentials', async () => {
   await assert.rejects(api('read/GetStack', {}, {base:'https://fixture.invalid',key:'fixture',secret:'fixture',fetcher:async()=>({ok:false,status:500,json:async()=>({error:'secret body'})})}), error=>!error.message.includes('secret body') && error.message.includes('500'));
 });
+test('reports proxy challenges without logging returned HTML',async()=>{
+ await assert.rejects(api('read/GetStack',{}, {base:'https://fixture.invalid',key:'fixture',secret:'fixture',fetcher:async()=>({ok:false,status:403,headers:{get:()=> 'challenge'},json:async()=>{throw new Error('sensitive HTML body');}})}),error=>error.message.includes('403; Cloudflare challenge')&&!error.message.includes('sensitive HTML'));
+});
 test('waits for asynchronous success and rejects failed deployments', async () => {
   let calls=0;
   const connection={base:'https://fixture.invalid',key:'fixture',secret:'fixture',fetcher:async()=>({ok:true,status:200,json:async()=>++calls===1?{status:'InProgress'}:{status:'Complete',success:true}})};
