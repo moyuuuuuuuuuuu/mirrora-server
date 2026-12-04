@@ -1,0 +1,23 @@
+name: Komodo Connection Check
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/komodo/**', '.github/workflows/komodo-*.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node --test .github/komodo/release-runner.test.mjs
+      - name: Read-only Komodo connection check
+        env:
+          KOMODO_URL: https://komodo.moyuu.ink
+          KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
+          KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
+        run: node .github/komodo/release-runner.mjs check

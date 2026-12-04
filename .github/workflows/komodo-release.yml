@@ -26,6 +26,12 @@ jobs:
       - run: node --test .github/komodo/release-runner.test.mjs
       - id: plan
         run: node .github/komodo/release-runner.mjs plan
+      - name: Verify scoped Komodo connection
+        env:
+          KOMODO_URL: https://komodo.moyuu.ink
+          KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
+          KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
+        run: node .github/komodo/release-runner.mjs check
   build:
     needs: plan
     runs-on: ubuntu-latest

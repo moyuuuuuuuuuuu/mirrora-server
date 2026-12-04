@@ -39,6 +39,10 @@ export function collectImages(config, directory) {
   return values;
 }
 
+export function validateIntegration(stack, config) {
+  if (stack.config.pre_deploy.command.trim() !== `sh ./prepare.sh ${config.stack}` || !stack.config.file_paths.some(file => file.includes('komodo-images.yaml'))) throw new Error('NAS release integration is not configured');
+}
+
 export async function api(request, payload, {base, key, secret, fetcher = fetch}) {
   const response = await fetcher(`${base}/${request}`, {
     method: 'POST', headers: {'Content-Type': 'application/json', 'X-Api-Key': key, 'X-Api-Secret': secret},
@@ -83,18 +87,22 @@ async function main() {
     console.log(`Prepared ${config.stack}: ${matrix.length} pinned components`);
     return;
   }
-  if (mode !== 'deploy') throw new Error('Expected plan or deploy');
-  const owned = collectImages(config, process.env.IMAGE_DIRECTORY);
-  if (!/^[0-9a-f]{40}-[0-9]+-[0-9]+$/.test(process.env.RELEASE_ID ?? '')) throw new Error('Invalid release identifier');
-  owned.KOMODO_RELEASE_ID = process.env.RELEASE_ID;
-  if (config.asset_origin) owned.KOMODO_ASSET_PREFIX = `releases/${process.env.RELEASE_ID}`;
-  for (const image of Object.values(owned).filter(value => value.startsWith('ghcr.io/'))) await assertAnonymousPull(image);
+  if (!['check', 'deploy'].includes(mode)) throw new Error('Expected plan, check or deploy');
   const base = process.env.KOMODO_URL;
   if (!base || new URL(base).protocol !== 'https:') throw new Error('Use an HTTPS Komodo URL');
   const connection = {base: base.replace(/\/$/, ''), key: process.env.KOMODO_API_KEY, secret: process.env.KOMODO_API_SECRET};
   if (!connection.key || !connection.secret) throw new Error('Configure both Komodo repository Secrets');
   const stack = await api('read/GetStack', {stack: config.stack}, connection);
-  if (stack.config.pre_deploy.command.trim() !== `sh ./prepare.sh ${config.stack}` || !stack.config.file_paths.some(file => file.includes('komodo-images.yaml'))) throw new Error('NAS release integration is not configured');
+  validateIntegration(stack, config);
+  if (mode === 'check') {
+    console.log(`Verified scoped Komodo connection and NAS configuration: ${config.stack}`);
+    return;
+  }
+  const owned = collectImages(config, process.env.IMAGE_DIRECTORY);
+  if (!/^[0-9a-f]{40}-[0-9]+-[0-9]+$/.test(process.env.RELEASE_ID ?? '')) throw new Error('Invalid release identifier');
+  owned.KOMODO_RELEASE_ID = process.env.RELEASE_ID;
+  if (config.asset_origin) owned.KOMODO_ASSET_PREFIX = `releases/${process.env.RELEASE_ID}`;
+  for (const image of Object.values(owned).filter(value => value.startsWith('ghcr.io/'))) await assertAnonymousPull(image);
   const environment = mergeEnvironment(stack.config.environment ?? '', owned);
   await api('write/UpdateStack', {id: config.stack, config: {environment}}, connection);
   // Do not retry mutation calls: a timed out response may already have started a deployment.

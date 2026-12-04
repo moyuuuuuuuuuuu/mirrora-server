@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {validateConfig, mergeEnvironment, collectImages, api, waitForUpdate} from './release-runner.mjs';
+import {validateConfig, validateIntegration, mergeEnvironment, collectImages, api, waitForUpdate} from './release-runner.mjs';
 const sha = 'a'.repeat(40);
 const config = () => ({stack:'tooldeck',components:[{service:'platform',key:'KOMODO_PLATFORM_IMAGE',repository:'moyuuuuuuuuuuu/tooldeck',image:'ghcr.io/moyuuuuuuuuuuu/komodo-tooldeck'}]});
 test('frontend revisions must be immutable and owned repositories', () => {
@@ -16,6 +16,12 @@ test('frontend revisions must be immutable and owned repositories', () => {
 test('replaces only owned deployment fields and keeps other environment settings', () => {
   const result = mergeEnvironment('MIRRORA_ENV_FILE=/production.env\nKOMODO_PLATFORM_IMAGE=old\nOTHER=keep\n', {KOMODO_PLATFORM_IMAGE:'new', KOMODO_RELEASE_ID:'v1'});
   assert.equal(result, 'MIRRORA_ENV_FILE=/production.env\nOTHER=keep\nKOMODO_PLATFORM_IMAGE=new\nKOMODO_RELEASE_ID=v1\n');
+});
+test('accepts Komodo normalized command newlines and rejects another project hook',()=>{
+ const stack={config:{pre_deploy:{command:'sh ./prepare.sh tooldeck\n'},file_paths:['/fixtures/komodo-images.yaml']}};
+ validateIntegration(stack,config());
+ stack.config.pre_deploy.command='sh ./prepare.sh mirrora\n';
+ assert.throws(()=>validateIntegration(stack,config()),/not configured/);
 });
 test('rejects incomplete, duplicate, mutable or foreign image bundles', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'komodo-fixture-'));
