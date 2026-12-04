@@ -1,0 +1,15 @@
+name: Komodo project private network
+description: Join the dedicated deployment network with this repository's approved node identity
+inputs:
+  identity:
+    description: Repository-specific ZeroTier node identity; no Central API token
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: node .github/komodo/private-network.mjs
+    - shell: bash
+      env:
+        ZEROTIER_IDENTITY: ${{ inputs.identity }}
+      run: bash .github/komodo/zerotier.sh up

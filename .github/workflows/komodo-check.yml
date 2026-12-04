@@ -3,21 +3,32 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/komodo/**', '.github/workflows/komodo-*.yml']
+    paths: ['.github/komodo/**', '.github/actions/komodo-private-network/**', '.github/workflows/komodo-*.yml']
 permissions:
   contents: read
+concurrency:
+  group: komodo-production
+  cancel-in-progress: false
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: node --test .github/komodo/release-runner.test.mjs
+      - run: node --test .github/komodo/*.test.mjs
+      - name: Connect project deployment network
+        uses: ./.github/actions/komodo-private-network
+        with:
+          identity: ${{ secrets.KOMODO_ZEROTIER_IDENTITY }}
       - name: Read-only Komodo connection check
         env:
-          KOMODO_URL: https://komodo.moyuu.ink
           KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
           KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
-        run: node .github/komodo/release-runner.mjs check
+        run: |
+          node .github/komodo/release-runner.mjs check
+          node .github/komodo/private-network-check.mjs
+      - name: Disconnect deployment network and erase temporary identity
+        if: always()
+        run: bash .github/komodo/zerotier.sh down

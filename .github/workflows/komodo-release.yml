@@ -23,15 +23,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: node --test .github/komodo/release-runner.test.mjs
+      - run: node --test .github/komodo/*.test.mjs
       - id: plan
         run: node .github/komodo/release-runner.mjs plan
+      - name: Connect project deployment network
+        uses: ./.github/actions/komodo-private-network
+        with:
+          identity: ${{ secrets.KOMODO_ZEROTIER_IDENTITY }}
       - name: Verify scoped Komodo connection
         env:
-          KOMODO_URL: https://komodo.moyuu.ink
           KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
           KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
         run: node .github/komodo/release-runner.mjs check
+      - name: Disconnect deployment network and erase temporary identity
+        if: always()
+        run: bash .github/komodo/zerotier.sh down
   build:
     needs: plan
     runs-on: ubuntu-latest
@@ -99,11 +105,17 @@ jobs:
           pattern: image-*
           merge-multiple: true
           path: ${{ runner.temp }}/komodo-images
+      - name: Connect project deployment network
+        uses: ./.github/actions/komodo-private-network
+        with:
+          identity: ${{ secrets.KOMODO_ZEROTIER_IDENTITY }}
       - name: Deploy and wait for healthy containers
         env:
-          KOMODO_URL: https://komodo.moyuu.ink
           KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
           KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
           IMAGE_DIRECTORY: ${{ runner.temp }}/komodo-images
           RELEASE_ID: ${{ needs.plan.outputs.release }}
         run: node .github/komodo/release-runner.mjs deploy
+      - name: Disconnect deployment network and erase temporary identity
+        if: always()
+        run: bash .github/komodo/zerotier.sh down
