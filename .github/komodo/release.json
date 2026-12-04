@@ -1,0 +1,28 @@
+{
+  "stack": "mirrora",
+  "asset_origin": "https://mirrora.bj.bcebos.com",
+  "components": [
+    {
+      "service": "server",
+      "key": "KOMODO_SERVER_IMAGE",
+      "repository": "moyuuuuuuuuuuu/mirrora-server",
+      "image": "ghcr.io/moyuuuuuuuuuuu/komodo-mirrora-server",
+      "context": "."
+    },
+    {
+      "service": "cutout",
+      "key": "KOMODO_CUTOUT_IMAGE",
+      "repository": "moyuuuuuuuuuuu/mirrora-server",
+      "image": "ghcr.io/moyuuuuuuuuuuu/komodo-mirrora-cutout",
+      "context": "cutout"
+    },
+    {
+      "service": "web",
+      "key": "KOMODO_WEB_IMAGE",
+      "repository": "moyuuuuuuuuuuu/mirrora",
+      "image": "ghcr.io/moyuuuuuuuuuuu/komodo-mirrora-web",
+      "context": ".",
+      "ref": "5f1982bdeb372e8fe04f55c1fefc7ab2e326d1e0"
+    }
+  ]
+}

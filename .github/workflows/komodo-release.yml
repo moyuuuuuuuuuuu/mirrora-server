@@ -1,0 +1,103 @@
+name: Komodo Release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy to NAS after building (false only builds and publishes images)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: komodo-production
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node --test .github/komodo/release-runner.test.mjs
+      - id: plan
+        run: node .github/komodo/release-runner.mjs plan
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: source
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: source/${{ matrix.context }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ matrix.image }}:run-${{ github.run_id }}-${{ github.run_attempt }}
+          build-args: ${{ matrix.build_args }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ matrix.ref }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+      - name: Record immutable image
+        env:
+          IMAGE: ${{ matrix.image }}@${{ steps.image.outputs.digest }}
+          IMAGE_KEY: ${{ matrix.key }}
+          SERVICE: ${{ matrix.service }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const dir=process.env.RUNNER_TEMP+"/komodo-images";
+            fs.mkdirSync(dir,{recursive:true});
+            fs.writeFileSync(dir+"/"+process.env.SERVICE+".json",JSON.stringify({key:process.env.IMAGE_KEY,image:process.env.IMAGE}));
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.service }}
+          path: ${{ runner.temp }}/komodo-images/*.json
+          retention-days: 90
+  deploy:
+    needs: [plan, build]
+    if: (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.deploy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/komodo-images
+      - name: Deploy and wait for healthy containers
+        env:
+          KOMODO_URL: https://komodo.moyuu.ink
+          KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
+          KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
+          IMAGE_DIRECTORY: ${{ runner.temp }}/komodo-images
+          RELEASE_ID: ${{ needs.plan.outputs.release }}
+        run: node .github/komodo/release-runner.mjs deploy
